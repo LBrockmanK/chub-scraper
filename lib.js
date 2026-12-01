@@ -66,6 +66,24 @@ export function nodeFromLocalCard(cardData) {
     };
 }
 
+/**
+ * Reads image URLs from a Chub gallery response. Chub has returned both a
+ * top-level `nodes` list and a `data.nodes` list from its gallery endpoints.
+ * Keep the response parsing independent from the request so it can be tested
+ * without talking to Chub.
+ * @param {object} response Parsed gallery response.
+ * @returns {string[]} Gallery image URLs.
+ */
+export function galleryImageUrlsFromResponse(response) {
+    const nodes = Array.isArray(response?.nodes)
+        ? response.nodes
+        : Array.isArray(response?.data?.nodes) ? response.data.nodes : [];
+
+    return nodes
+        .map(node => node?.primary_image_path)
+        .filter(url => typeof url === 'string' && url.length > 0);
+}
+
 export function extractRawImageUrls(node, galleryImageUrls = []) {
     const images = [];
     const seen = new Set();

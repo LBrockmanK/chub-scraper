@@ -1,6 +1,7 @@
 import {
     extractRawImageUrls,
     nodeFromLocalCard,
+    galleryImageUrlsFromResponse,
     guessExtension,
     generateFilename,
     resolveCollision,
@@ -12,6 +13,9 @@ import {
     VIDEO_EXTENSIONS,
 } from './lib.js';
 import { convertAvif } from './avif.js';
+
+const CHUB_GALLERY_API = 'https://api.chub.ai/api/gallery/project';
+const CHUB_GALLERY_PAGE_SIZE = 24;
 
 // SillyTavern's MEDIA_REQUEST_TYPE bitflags: IMAGE 0b001 | VIDEO 0b010.
 // Converted clips are .webm, so the listing must include video or dedup can never see them.
@@ -42,6 +46,39 @@ async function corsFetch(url) {
         throw new Error(`Fetch failed (${response.status}): ${url}`);
     }
     return response;
+}
+
+async function fetchGalleryFromChub(projectId, onProgress) {
+    if (!projectId) return [];
+
+    const urls = [];
+    const seen = new Set();
+
+    // Chub caps gallery pages at 24 items. Continue until a short page, and
+    // also stop when a page yields no new URLs in case the API ignores `page`.
+    for (let page = 1; ; page++) {
+        onProgress(`Fetching Chub gallery (page ${page})...`);
+        const query = new URLSearchParams({
+            nsfw: 'true',
+            page: String(page),
+            limit: String(CHUB_GALLERY_PAGE_SIZE),
+        });
+        const resp = await corsFetch(`${CHUB_GALLERY_API}/${encodeURIComponent(projectId)}?${query}`);
+        const data = await resp.json();
+        const pageUrls = galleryImageUrlsFromResponse(data);
+        let added = 0;
+
+        for (const url of pageUrls) {
+            if (seen.has(url)) continue;
+            seen.add(url);
+            urls.push(url);
+            added++;
+        }
+
+        if (pageUrls.length < CHUB_GALLERY_PAGE_SIZE || added === 0) break;
+    }
+
+    return urls;
 }
 
 async function hashContent(arrayBuffer) {
@@ -118,8 +155,9 @@ function arrayBufferToBase64(buffer) {
     return btoa(binary);
 }
 
-// Chub's API now refuses character and gallery requests from scripts, so the card
-// text is read from SillyTavern's local copy and gallery images are not fetched.
+// Chub's character endpoint refuses some scripted requests, so card text comes
+// from SillyTavern's local copy. The gallery remains available through Chub's
+// dedicated API host and is keyed by the project id stored in that local card.
 async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
     onProgress('Reading the local card...');
 
@@ -131,7 +169,20 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
         throw new Error('This character has no Chub origin in its card data.');
     }
 
-    const imageEntries = extractRawImageUrls(node);
+    let galleryUrls = [];
+    const projectId = node.extensions?.chub?.id;
+    if (projectId) {
+        try {
+            galleryUrls = await fetchGalleryFromChub(projectId, onProgress);
+        } catch (err) {
+            if (err instanceof CorsProxyDisabledError) throw err;
+            // Keep importing the card and embedded images when Chub temporarily
+            // rejects the gallery request, but make the omission diagnosable.
+            console.warn(`[Chub Gallery] Could not fetch project ${projectId}:`, err);
+        }
+    }
+
+    const imageEntries = extractRawImageUrls(node, galleryUrls);
     if (imageEntries.length === 0) {
         return { added: 0, skipped: 0, failed: 0, converted: 0, stills: 0, posters: 0, posterReasons: [], total: 0 };
     }

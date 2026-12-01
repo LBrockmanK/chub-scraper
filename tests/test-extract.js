@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { isSiteChrome, extractImagesFromHtml, extractRawImageUrls, nodeFromLocalCard } from '../lib.js';
+import {
+    isSiteChrome,
+    extractImagesFromHtml,
+    extractRawImageUrls,
+    nodeFromLocalCard,
+    galleryImageUrlsFromResponse,
+} from '../lib.js';
 
 describe('isSiteChrome', () => {
     it('filters chub logo URLs', () => {
@@ -299,5 +305,37 @@ describe('nodeFromLocalCard', () => {
     it('tolerates a card with only a Chub origin', () => {
         const images = extractRawImageUrls(nodeFromLocalCard({ extensions: { chub: { full_path: 'a/b' } } }));
         assert.deepEqual(images, [{ url: 'https://avatars.charhub.io/avatars/a/b/chara_card_v2.png', source: 'card' }]);
+    });
+});
+
+describe('galleryImageUrlsFromResponse', () => {
+    it('extracts primary image paths from the current response shape', () => {
+        assert.deepEqual(galleryImageUrlsFromResponse({
+            nodes: [
+                { primary_image_path: 'https://example.com/gallery-1.png' },
+                { primary_image_path: 'https://example.com/gallery-2.webp' },
+            ],
+        }), [
+            'https://example.com/gallery-1.png',
+            'https://example.com/gallery-2.webp',
+        ]);
+    });
+
+    it('accepts data.nodes and ignores malformed entries', () => {
+        assert.deepEqual(galleryImageUrlsFromResponse({
+            data: {
+                nodes: [
+                    null,
+                    {},
+                    { primary_image_path: '' },
+                    { primary_image_path: 'https://example.com/gallery.png' },
+                ],
+            },
+        }), ['https://example.com/gallery.png']);
+    });
+
+    it('returns an empty list for an invalid response', () => {
+        assert.deepEqual(galleryImageUrlsFromResponse(undefined), []);
+        assert.deepEqual(galleryImageUrlsFromResponse({ nodes: null }), []);
     });
 });
