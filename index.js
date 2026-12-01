@@ -14,7 +14,10 @@ import {
 } from './lib.js';
 import { convertAvif } from './avif.js';
 
-const CHUB_GALLERY_API = 'https://api.chub.ai/api/gallery/project';
+const CHUB_GALLERY_APIS = [
+    'https://gateway.chub.ai/api/gallery/project',
+    'https://api.chub.ai/api/gallery/project',
+];
 const CHUB_GALLERY_PAGE_SIZE = 24;
 
 // SillyTavern's MEDIA_REQUEST_TYPE bitflags: IMAGE 0b001 | VIDEO 0b010.
@@ -32,9 +35,24 @@ class CorsProxyDisabledError extends Error {
     }
 }
 
-async function corsFetch(url) {
+async function corsFetch(url, directHeaders = {}) {
+    // A real browser request can pass Chub's Cloudflare checks where the
+    // server-side CORS proxy is rejected as automated traffic. Only fall back
+    // to the proxy when the browser cannot read the response (usually CORS).
+    try {
+        const directResponse = await fetch(url, { headers: directHeaders });
+        if (!directResponse.ok) {
+            throw new Error(`Fetch failed (${directResponse.status}): ${url}`);
+        }
+        return directResponse;
+    } catch (directError) {
+        // An HTTP response was readable, so this was not a CORS failure and a
+        // proxy retry would only hide the real status.
+        if (directError.message?.startsWith('Fetch failed (')) throw directError;
+    }
+
     const response = await fetch(`/proxy/${encodeURIComponent(url)}`, {
-        headers: stContext().getRequestHeaders(),
+        headers: { ...stContext().getRequestHeaders(), ...directHeaders },
     });
     if (response.status === 404) {
         const text = await response.text();
@@ -51,34 +69,44 @@ async function corsFetch(url) {
 async function fetchGalleryFromChub(projectId, onProgress) {
     if (!projectId) return [];
 
-    const urls = [];
-    const seen = new Set();
+    let lastError;
+    for (const apiBase of CHUB_GALLERY_APIS) {
+        const urls = [];
+        const seen = new Set();
 
-    // Chub caps gallery pages at 24 items. Continue until a short page, and
-    // also stop when a page yields no new URLs in case the API ignores `page`.
-    for (let page = 1; ; page++) {
-        onProgress(`Fetching Chub gallery (page ${page})...`);
-        const query = new URLSearchParams({
-            nsfw: 'true',
-            page: String(page),
-            limit: String(CHUB_GALLERY_PAGE_SIZE),
-        });
-        const resp = await corsFetch(`${CHUB_GALLERY_API}/${encodeURIComponent(projectId)}?${query}`);
-        const data = await resp.json();
-        const pageUrls = galleryImageUrlsFromResponse(data);
-        let added = 0;
+        try {
+            // Chub caps gallery pages at 24 items. Continue until a short page,
+            // and stop on a repeated page in case `page` is ignored.
+            for (let page = 1; ; page++) {
+                onProgress(`Fetching Chub gallery (page ${page})...`);
+                const query = new URLSearchParams({
+                    nsfw: 'true',
+                    page: String(page),
+                    limit: String(CHUB_GALLERY_PAGE_SIZE),
+                });
+                const url = `${apiBase}/${encodeURIComponent(projectId)}?${query}`;
+                const resp = await corsFetch(url, { Accept: 'application/json' });
+                const data = await resp.json();
+                const pageUrls = galleryImageUrlsFromResponse(data);
+                let added = 0;
 
-        for (const url of pageUrls) {
-            if (seen.has(url)) continue;
-            seen.add(url);
-            urls.push(url);
-            added++;
+                for (const imageUrl of pageUrls) {
+                    if (seen.has(imageUrl)) continue;
+                    seen.add(imageUrl);
+                    urls.push(imageUrl);
+                    added++;
+                }
+
+                if (pageUrls.length < CHUB_GALLERY_PAGE_SIZE || added === 0) break;
+            }
+            return urls;
+        } catch (err) {
+            if (err instanceof CorsProxyDisabledError) throw err;
+            lastError = err;
         }
-
-        if (pageUrls.length < CHUB_GALLERY_PAGE_SIZE || added === 0) break;
     }
 
-    return urls;
+    throw lastError || new Error('Chub gallery request failed.');
 }
 
 async function hashContent(arrayBuffer) {
@@ -170,6 +198,7 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
     }
 
     let galleryUrls = [];
+    let galleryError = null;
     const projectId = node.extensions?.chub?.id;
     if (projectId) {
         try {
@@ -179,12 +208,13 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
             // Keep importing the card and embedded images when Chub temporarily
             // rejects the gallery request, but make the omission diagnosable.
             console.warn(`[Chub Gallery] Could not fetch project ${projectId}:`, err);
+            galleryError = err.message || String(err);
         }
     }
 
     const imageEntries = extractRawImageUrls(node, galleryUrls);
     if (imageEntries.length === 0) {
-        return { added: 0, skipped: 0, failed: 0, converted: 0, stills: 0, posters: 0, posterReasons: [], total: 0 };
+        return { added: 0, skipped: 0, failed: 0, converted: 0, stills: 0, posters: 0, posterReasons: [], total: 0, galleryError };
     }
 
     onProgress(`Found ${imageEntries.length} image(s). Checking existing gallery...`);
@@ -277,6 +307,7 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
         added, skipped, failed, converted, stills, posters,
         posterReasons: [...posterReasons],
         total: imageEntries.length,
+        galleryError,
     };
 }
 
@@ -351,6 +382,15 @@ function injectButton(galleryElement) {
             if (result.total === 0) parts.push('No images in the card');
 
             toastr.info(parts.join(', '), 'Chub Gallery Scraper');
+
+            if (result.galleryError) {
+                toastr.warning(
+                    `Chub's gallery list could not be fetched (${result.galleryError}). `
+                    + 'Card and embedded images were still processed.',
+                    'Chub Gallery Scraper',
+                    { timeOut: 12000 },
+                );
+            }
 
             // A degraded conversion must not read as plain success. Say what happened,
             // why, and that a retry can still fix it.
