@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { isSiteChrome, extractImagesFromHtml, extractRawImageUrls } from '../lib.js';
+import { isSiteChrome, extractImagesFromHtml, extractRawImageUrls, nodeFromLocalCard } from '../lib.js';
 
 describe('isSiteChrome', () => {
     it('filters chub logo URLs', () => {
@@ -261,5 +261,43 @@ describe('extractRawImageUrls', () => {
         const result = extractRawImageUrls(node);
         assert.equal(result.length, 1);
         assert.equal(result[0].source, 'greeting_3');
+    });
+});
+
+describe('nodeFromLocalCard', () => {
+    const card = {
+        creator_notes: '<img src="https://files.catbox.moe/notes.png">',
+        first_mes: '![x](https://files.catbox.moe/first.png)',
+        alternate_greetings: ['', '<img src="https://files.catbox.moe/alt2.webp">'],
+        character_book: { entries: [{ content: 'https://files.catbox.moe/lore.gif' }] },
+        extensions: {
+            chub: {
+                id: 8273660,
+                full_path: 'someone/some-card-891f9325a5bc',
+                background_image: 'https://files.catbox.moe/bg.jpg',
+            },
+        },
+    };
+
+    it('returns null without a Chub origin', () => {
+        assert.equal(nodeFromLocalCard({ extensions: {} }), null);
+        assert.equal(nodeFromLocalCard(undefined), null);
+    });
+
+    it('feeds every local field through extractRawImageUrls with the old source names', () => {
+        const images = extractRawImageUrls(nodeFromLocalCard(card));
+        assert.deepEqual(images, [
+            { url: 'https://avatars.charhub.io/avatars/someone/some-card-891f9325a5bc/chara_card_v2.png', source: 'card' },
+            { url: 'https://files.catbox.moe/bg.jpg', source: 'background' },
+            { url: 'https://files.catbox.moe/notes.png', source: 'description' },
+            { url: 'https://files.catbox.moe/first.png', source: 'first_message' },
+            { url: 'https://files.catbox.moe/alt2.webp', source: 'greeting_2' },
+            { url: 'https://files.catbox.moe/lore.gif', source: 'world_info_1' },
+        ]);
+    });
+
+    it('tolerates a card with only a Chub origin', () => {
+        const images = extractRawImageUrls(nodeFromLocalCard({ extensions: { chub: { full_path: 'a/b' } } }));
+        assert.deepEqual(images, [{ url: 'https://avatars.charhub.io/avatars/a/b/chara_card_v2.png', source: 'card' }]);
     });
 });

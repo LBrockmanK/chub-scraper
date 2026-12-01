@@ -36,6 +36,36 @@ export function extractImagesFromHtml(html, fieldName) {
     return results;
 }
 
+const CHUB_AVATAR_BASE = 'https://avatars.charhub.io/avatars';
+
+/**
+ * Builds the node shape extractRawImageUrls reads from the card SillyTavern keeps locally.
+ * Chub's API refuses character requests from scripts, so the card text comes from the
+ * local copy. The card image comes from Chub's image server, which still serves scripts;
+ * it is the same file the API's max_res_url named, so earlier downloads still dedup.
+ * The local card has no gallery list, so gallery images are not covered here.
+ * @param {object} cardData The character's `data` object (character card v2/v3).
+ * @returns {object|null} A node for extractRawImageUrls, or null without a Chub origin.
+ */
+export function nodeFromLocalCard(cardData) {
+    const chub = cardData?.extensions?.chub;
+    const fullPath = chub?.full_path;
+    if (!fullPath) return null;
+    return {
+        max_res_url: `${CHUB_AVATAR_BASE}/${fullPath}/chara_card_v2.png`,
+        // The creator notes. SillyTavern's Chub import fills creator_notes from
+        // definition.description; they are scanned under the 'description' source
+        // so filenames match earlier runs.
+        description: cardData.creator_notes || '',
+        extensions: { chub },
+        definition: {
+            first_mes: cardData.first_mes || '',
+            alternate_greetings: cardData.alternate_greetings || [],
+            character_book: cardData.character_book,
+        },
+    };
+}
+
 export function extractRawImageUrls(node, galleryImageUrls = []) {
     const images = [];
     const seen = new Set();

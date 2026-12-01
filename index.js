@@ -1,5 +1,6 @@
 import {
     extractRawImageUrls,
+    nodeFromLocalCard,
     guessExtension,
     generateFilename,
     resolveCollision,
@@ -11,9 +12,6 @@ import {
     VIDEO_EXTENSIONS,
 } from './lib.js';
 import { convertAvif } from './avif.js';
-
-const CHUB_API = 'https://api.chub.ai/api/characters';
-const CHUB_GALLERY_API = 'https://gateway.chub.ai/api/gallery/project';
 
 // SillyTavern's MEDIA_REQUEST_TYPE bitflags: IMAGE 0b001 | VIDEO 0b010.
 // Converted clips are .webm, so the listing must include video or dedup can never see them.
@@ -44,27 +42,6 @@ async function corsFetch(url) {
         throw new Error(`Fetch failed (${response.status}): ${url}`);
     }
     return response;
-}
-
-async function fetchCharacterFromChub(fullPath) {
-    const url = `${CHUB_API}/${fullPath}?full=true`;
-    const resp = await corsFetch(url);
-    const data = await resp.json();
-    return data.node || data;
-}
-
-async function fetchGalleryFromChub(projectId) {
-    const url = `${CHUB_GALLERY_API}/${projectId}?limit=100&count=false`;
-    try {
-        const resp = await corsFetch(url);
-        const data = await resp.json();
-        return (data.nodes || [])
-            .map(n => n.primary_image_path)
-            .filter(Boolean);
-    } catch (err) {
-        if (err instanceof CorsProxyDisabledError) throw err;
-        return [];
-    }
 }
 
 async function hashContent(arrayBuffer) {
@@ -141,18 +118,20 @@ function arrayBufferToBase64(buffer) {
     return btoa(binary);
 }
 
-async function fetchAndImportImages(chubFullPath, galleryFolder, onProgress) {
-    onProgress('Fetching character data from Chub...');
+// Chub's API now refuses character and gallery requests from scripts, so the card
+// text is read from SillyTavern's local copy and gallery images are not fetched.
+async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
+    onProgress('Reading the local card...');
 
-    const node = await fetchCharacterFromChub(chubFullPath);
-
-    let galleryUrls = [];
-    if (node.hasGallery && node.id) {
-        onProgress('Fetching gallery...');
-        galleryUrls = await fetchGalleryFromChub(node.id);
+    const context = stContext();
+    // A lazily loaded character holds only a summary until it is unshallowed.
+    await context.unshallowCharacter?.(characterId);
+    const node = nodeFromLocalCard(context.characters?.[characterId]?.data);
+    if (!node) {
+        throw new Error('This character has no Chub origin in its card data.');
     }
 
-    const imageEntries = extractRawImageUrls(node, galleryUrls);
+    const imageEntries = extractRawImageUrls(node);
     if (imageEntries.length === 0) {
         return { added: 0, skipped: 0, failed: 0, converted: 0, stills: 0, posters: 0, posterReasons: [], total: 0 };
     }
@@ -302,7 +281,7 @@ function injectButton(galleryElement) {
         icon.classList.replace('fa-cloud-arrow-down', 'fa-spinner');
         icon.classList.add('fa-spin');
         try {
-            const result = await fetchAndImportImages(fullPath, folder, (msg) => {
+            const result = await fetchAndImportImages(stContext().characterId, folder, (msg) => {
                 btn.title = msg;
             });
 
@@ -318,7 +297,7 @@ function injectButton(galleryElement) {
             }
             if (result.skipped > 0) parts.push(`${result.skipped} skipped`);
             if (result.failed > 0) parts.push(`${result.failed} failed`);
-            if (result.total === 0) parts.push('No images on Chub');
+            if (result.total === 0) parts.push('No images in the card');
 
             toastr.info(parts.join(', '), 'Chub Gallery Scraper');
 
