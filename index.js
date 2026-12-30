@@ -384,7 +384,7 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
                 });
                 // Written at once: the steps up to the saved still picture can fail or skip it.
                 if (conversion.retryable === true) {
-                    console.warn(`[Chub Gallery] This import made no video of this clip (${conversion.reason}): ${entry.url}`);
+                    console.warn(`[Chub Gallery] This attempt made no video of the clip (${conversion.reason}): ${entry.url}`);
                 }
                 uploadBuffer = conversion.buffer;
                 uploadExt = conversion.ext;

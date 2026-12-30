@@ -291,6 +291,41 @@ test('the log gives the reason when the upload of the still picture fails or the
     assert.equal(unlisted.messagesOf('error').length, 1);
     assertReasonOnly(unlisted);
 
+    // The hash of the still picture fails after the conversion.
+    const unhashed = simulate(clipOnly);
+    const digest = crypto.subtle.digest;
+    crypto.subtle.digest = async (algorithm, data) => {
+        if (Buffer.from(data).equals(Buffer.from(STILL_BYTES))) throw new Error('The hash failed');
+        return digest.call(crypto.subtle, algorithm, data);
+    };
+    try {
+        await runImport(unhashed);
+    } finally {
+        crypto.subtle.digest = digest;
+    }
+    assert.deepEqual(unhashed.messages, [{ kind: 'info', text: '1 added, 1 failed' }]);
+    assertReasonOnly(unhashed);
+
+    // One clip at two addresses. The first attempt makes no video and its poster is refused.
+    // The second attempt of the same import saves the video.
+    const secondAddress = 'https://pictures.test/second.avif';
+    const answer = { bytes: avif('clip'), type: 'image/avif' };
+    const twice = simulate({
+        characters: bobWith(CLIP, secondAddress),
+        web: { [CLIP]: answer, [secondAddress]: answer },
+    });
+    installMediaTools({ encoderFails: true });
+    twice.onWeb = (address) => {
+        if (address === secondAddress) installMediaTools();
+    };
+    twice.failUpload = ({ filename }) => (filename.endsWith('_poster') ? { status: 500 } : null);
+    await runImport(twice);
+    const [attempt, ...more] = clipWarnings(twice);
+    assert.deepEqual(more, []);
+    assert.match(attempt?.text ?? '', /This attempt .*\(encode-failed\)/);
+    assert.doesNotMatch(attempt.text, /import/i);
+    assert.equal([...twice.files.keys()].filter(name => name.endsWith('.webm')).length, 1);
+
     // The control: a still picture that is the final answer gets no such line.
     installMediaTools({ isAnimated: () => false });
     const final = simulate(clipOnly);
