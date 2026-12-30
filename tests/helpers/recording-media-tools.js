@@ -7,7 +7,8 @@
 import { installMediaTools } from './media-tools.js';
 
 /**
- * @param {object} [options] Those of installMediaTools, and:
+ * @param {object} [options] Those of installMediaTools, except `videoTools: false`, which leaves no
+ *        media tools to record, and:
  * @param {(config: {codec: string}) => Promise<{supported: boolean}>} [options.supports] Answers the
  *        codec probe.
  * @param {number} [options.dropsOutput] The index of the encoded frame for which the encoder gives no

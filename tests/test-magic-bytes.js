@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { guessExtension, VIDEO_EXTENSIONS } from '../lib.js';
+import { contentExtension, guessExtension, VIDEO_EXTENSIONS } from '../lib.js';
 
 const ascii = (text) => Array.from(text, c => c.charCodeAt(0));
 
@@ -144,9 +144,14 @@ describe('guessExtension and video files', () => {
             ['https://example.com/photo.png', 'video/webm', webm],
         ];
 
-        for (const [url, contentType, buffer] of downloads) {
-            const ext = guessExtension(url, contentType, buffer);
-            assert.equal(VIDEO_EXTENSIONS.has(ext), false, `${url} as '${contentType}' is named ${ext}`);
+        // The import names a download through contentExtension, which has rules of its own.
+        for (const namer of [guessExtension, contentExtension]) {
+            for (const [url, contentType, buffer] of downloads) {
+                const ext = namer(url, contentType, buffer);
+                assert.equal(
+                    VIDEO_EXTENSIONS.has(ext), false, `${namer.name}: ${url} as '${contentType}' is named ${ext}`,
+                );
+            }
         }
     });
 });

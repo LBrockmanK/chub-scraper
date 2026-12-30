@@ -70,8 +70,11 @@ test('VP8 is used when the VP9 probe throws', async () => {
 test('the codec is probed again after a clip found none', async () => {
     const avif = await load('probe-after-none');
     let broken = true;
+    // One entry for each probe call: whether the fault was still there.
+    const probes = [];
     installRecordingTools({
         supports: async () => {
+            probes.push(broken);
             if (broken) throw new Error('synthetic passing fault of the probe');
             return { supported: true };
         },
@@ -80,6 +83,7 @@ test('the codec is probed again after a clip found none', async () => {
     assertRetryableStill(await convert(avif), 'encode-failed');
     broken = false;
     assert.equal((await convert(avif)).kind, 'video');
+    assert.equal(probes.includes(false), true, 'no probe ran for the second clip');
 });
 
 test('a clip becomes a retryable still when the browser cannot decode AVIF', async () => {

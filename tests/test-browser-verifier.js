@@ -87,11 +87,12 @@ function installBrowser({ missing, ...tools } = {}) {
 
 const startsWithFrames = failure => failure.startsWith('frames');
 
-function assertFailsOnFrameCount(report) {
+function assertFailsOnFrameCount(report, counted) {
     assert.equal(report.pass, false);
-    const [{ failures }] = report.results;
+    const [{ failures, frames }] = report.results;
     assert.equal(failures.length, 1, failures.join('; '));
     assert.equal(startsWithFrames(failures[0]), true, failures[0]);
+    assert.equal(frames, counted);
 }
 
 test('a synthetic clip with the expected frame count passes', async () => {
@@ -107,7 +108,7 @@ test('a synthetic clip with the expected frame count passes', async () => {
 test('a synthetic clip with another frame count fails on the frame count', async () => {
     installBrowser();
 
-    assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif', FRAMES + 1)]));
+    assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif', FRAMES + 1)]), FRAMES);
 });
 
 test('a clip that lost a frame in the encoder fails on the frame count', async () => {
@@ -122,7 +123,7 @@ test('a clip that lost a frame in the encoder fails on the frame count', async (
     const segment = childrenOf(new Uint8Array(converted.buffer)).find(c => c.id === '18538067');
     assert.deepEqual(findAll(segment.data, '1f43b675').map(c => findAll(c.data, 'a3').length), [64, 64, 1]);
 
-    assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif')]));
+    assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif')]), FRAMES - 1);
 });
 
 test('the verifier asks only the address it was given', async () => {
@@ -144,4 +145,11 @@ test('a result that is not a video carries no frame count', async () => {
         assert.equal('frames' in result, false, result.file);
         assert.equal(result.failures.some(startsWithFrames), false, result.failures.join('; '));
     }
+
+    // Each case failed for its own reason: one reached a still picture, the other was not served.
+    const [still, gone] = report.results;
+    assert.equal(still.file, 'still.avif');
+    assert.equal(still.failures.includes("kind was 'still', expected 'video'"), true, still.failures.join('; '));
+    assert.equal(gone.file, 'gone.avif');
+    assert.deepEqual(gone.failures, ['Error: fetch failed: 404']);
 });
