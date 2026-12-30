@@ -76,23 +76,28 @@ function checkDeadline(deadline, step) {
 /**
  * Waits for `pending`, but not until `deadline`, a moment on Date.now()'s clock.
  * An answer counts only when the clock has not reached the limit as it arrives,
- * whether or not the timer has run by then.
+ * whether or not the timer has run by then. When the limit is reached already, the
+ * wait fails at once, because a delayed timer would hold it open.
  *
  * The browser's media tools take no abort signal, so the step itself runs on. A
  * result that arrives after the limit goes to `discard`, to be closed there.
  */
 async function withDeadline(deadline, pending, step, discard) {
+    const timeLeft = deadline - Date.now();
+    let expired = timeLeft <= 0;
+    // Discards the answer of a wait that has already failed. The one that beats a
+    // delayed timer is discarded below; `expired` is false for it, so none is
+    // discarded twice. A late rejection is ignored.
+    pending.then(value => { if (expired) discard?.(value); }, () => {});
+    if (expired) throw timeLimitError(step);
+
     let timer;
-    let expired = false;
     const limit = new Promise((_resolve, reject) => {
         timer = setTimeout(() => {
             expired = true;
             reject(timeLimitError(step));
-        }, Math.max(0, deadline - Date.now()));
+        }, timeLeft);
     });
-    // Discards the answer that the timer beat. The one that beats a delayed timer
-    // is discarded below; `expired` is false for it, so none is discarded twice.
-    pending.then(value => { if (expired) discard?.(value); }, () => {});
     try {
         const value = await Promise.race([pending, limit]);
         if (Date.now() >= deadline) {

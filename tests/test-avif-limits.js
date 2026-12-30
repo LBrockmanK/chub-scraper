@@ -19,7 +19,11 @@ console.warn = () => {};
 
 const usualLimits = { ...avif.AVIF_LIMITS };
 
+/** The conversions that `convert` started in the running test. */
+const started = [];
+
 afterEach(() => {
+    started.length = 0;
     removeMediaTools();
     Object.assign(avif.AVIF_LIMITS, usualLimits);
     assertNothingWrittenOver();
@@ -40,7 +44,17 @@ function within(promise, ms = 3000) {
     return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
-const convert = (module = avif) => within(module.convertAvif(new ArrayBuffer(8)));
+function convert(module = avif, onProgress = undefined) {
+    const conversion = module.convertAvif(new ArrayBuffer(8), onProgress);
+    started.push(conversion);
+    return within(conversion);
+}
+
+/**
+ * Waits until every conversion of the running test has ended. It never throws, so that a `finally` can
+ * call it without hiding the failure of the test.
+ */
+const settled = () => within(Promise.allSettled(started)).catch(() => {});
 
 function assertStill(result, reason, retryable) {
     assert.deepEqual(
@@ -85,6 +99,23 @@ async function withStoppedClock(run) {
     } finally {
         Date.now = clock;
         globalThis.setTimeout = realTimeout;
+    }
+}
+
+/**
+ * Runs `run` while every timer without a delay is held, as a hidden tab delays the encoder's pause.
+ * `run` gets the list of the held timers. Then the timers run, and the conversions end.
+ */
+async function withHeldTimers(run) {
+    const timer = globalThis.setTimeout;
+    const held = [];
+    globalThis.setTimeout = (callback, ms, ...args) => (ms === 0 ? held.push(callback) : timer(callback, ms, ...args));
+    try {
+        return await run(held);
+    } finally {
+        globalThis.setTimeout = timer;
+        held.forEach(callback => callback());
+        await settled();
     }
 }
 
@@ -349,9 +380,9 @@ test('a codec probe that never returns is ended by the time limit, and the next 
 });
 
 /**
- * A codec probe whose every question waits until the test answers it. `release` answers every open
- * question with "supported", and every later one at once, so that no conversion and no timer of its
- * limit outlives a test that failed.
+ * A codec probe whose every question waits until the test answers it. `settle` answers every open
+ * question with "supported", and every later one at once, and waits until the conversions have ended.
+ * No conversion then outlives a test that failed.
  */
 function heldProbe() {
     const questions = [];
@@ -361,11 +392,12 @@ function heldProbe() {
         if (released) answer(true);
         else questions.push(answer);
     });
-    const release = () => {
+    const settle = async () => {
         released = true;
         questions.forEach(answer => answer(true));
+        await settled();
     };
-    return { questions, probe, release };
+    return { questions, probe, settle };
 }
 
 /**
@@ -406,7 +438,7 @@ test('a conversion that gives up on a codec probe leaves a newer probe in place'
             assert.equal((await c).kind, 'video');
             assert.equal((await d).kind, 'video');
         } finally {
-            held.release();
+            await held.settle();
         }
     });
 });
@@ -437,7 +469,7 @@ test('a codec that was found stays when an abandoned probe answers that there is
             assert.equal(questions.length, 3);
             assert.equal(seen.configs.at(-1).codec, 'vp09.00.10.08');
         } finally {
-            held.release();
+            await held.settle();
         }
     });
 });
@@ -471,7 +503,7 @@ test('an abandoned probe that answers that there is none leaves a newer running 
             assert.equal((await c).kind, 'video');
             assert.equal((await d).kind, 'video');
         } finally {
-            held.release();
+            await held.settle();
         }
     });
 });
@@ -503,7 +535,7 @@ test('after a probe that gave no answer or found no codec, the next clip probes 
             questions[3](true);
             assert.equal((await last).kind, 'video');
         } finally {
-            held.release();
+            await held.settle();
         }
     });
 });
@@ -533,7 +565,7 @@ test('a codec that one conversion got in time stays when another got it too late
                 assert.equal((await next).kind, 'video');
             });
         } finally {
-            held.release();
+            await held.settle();
         }
     });
 });
@@ -615,6 +647,143 @@ test('a file is not built when the clock is exactly at the time limit, and is bu
         installMediaTools();
         assert.equal((await convertMovingAtTheEnd(usualLimits.deadlineMs - 1)).kind, 'video');
     });
+});
+
+/** Lets everything run that waits for no timer. */
+const withoutTimers = () => new Promise(resolve => setImmediate(resolve));
+
+test('a step that starts when the time limit is reached ends at once while the timers are held', async () => {
+    const limit = usualLimits.deadlineMs;
+    await withStoppedClock(advance => withHeldTimers(async (held) => {
+        // Moves the clock to the limit in the report of the progress that directly precedes the step.
+        const reachingLimitAt = last => (frame) => { if (frame === last) advance(limit); };
+        // Moves it there inside the call that starts the step.
+        const reachingLimit = () => { advance(limit); return NEVER(); };
+
+        for (const { step, options, onProgress, queue = 0, encoders = 1, decoders = 1, module = avif } of [
+            {
+                step: "while the encoder's queue was full at frame 0", queue: 17, onProgress: reachingLimitAt(1),
+            },
+            {
+                step: 'while decoding frame 1',
+                options: { answers: { decode: (answer, frame) => (frame === 1 ? NEVER() : answer()) } },
+                onProgress: reachingLimitAt(1),
+            },
+            {
+                step: 'in the final flush',
+                options: { frames: 17, answers: { flush: NEVER } },
+                onProgress: reachingLimitAt(17),
+            },
+            {
+                step: 'in the test for AVIF support', options: { answers: { support: reachingLimit } },
+                encoders: 0, decoders: 0,
+            },
+            {
+                step: 'in the wait for the track list', options: { answers: { tracks: reachingLimit } },
+                encoders: 0,
+            },
+            {
+                step: 'in the codec probe', options: { answers: { probe: reachingLimit } },
+                encoders: 0, module: await import('../avif.js?probe-from-limit'),
+            },
+        ]) {
+            held.length = 0;
+            let encoder;
+            const seen = installMediaTools({
+                ...options, onEncode: (current) => { encoder = current; current.encodeQueueSize = queue; },
+            });
+            try {
+                const conversion = convert(module, onProgress);
+                await withoutTimers();
+                const states = seen.encoders.map(({ state }) => state);
+                const { decodersClosed } = seen;
+
+                assertTimedOut(await conversion, step);
+                assert.deepEqual(states, Array(encoders).fill('closed'), step);
+                assert.equal(decodersClosed, decoders, step);
+                // The pause has a timer of its own. No step has one for its limit.
+                assert.equal(held.length, queue ? 1 : 0, step);
+            } finally {
+                // Ends the wait of a conversion that has no limit on its pause.
+                if (encoder) encoder.encodeQueueSize = 0;
+            }
+        }
+
+        // One millisecond before the limit, the steps still count.
+        installMediaTools({ frames: 17 });
+        const inTime = await convert(avif, (frame) => { if (frame === 1) advance(limit - 1); });
+        assert.equal(inTime.kind, 'video');
+    }));
+});
+
+test('a frame of a decoding that starts when the time limit is reached is closed once', async () => {
+    await withStoppedClock(advance => withHeldTimers(async () => {
+        const convertReachingLimit = () => convert(avif, (frame) => {
+            if (frame === 1) advance(usualLimits.deadlineMs);
+        });
+
+        // The second frame arrives after the conversion has ended.
+        let arrive;
+        let seen = installMediaTools({
+            answers: {
+                decode: (answer, frame) => (frame === 1
+                    ? new Promise((resolve) => { arrive = () => resolve(answer()); })
+                    : answer()),
+            },
+        });
+        assertTimedOut(await convertReachingLimit(), 'while decoding frame 1');
+        assert.equal(seen.imagesClosed, 1);
+        arrive();
+        await withoutTimers();
+        assert.equal(seen.imagesClosed, 2);
+        assert.equal(seen.encoded, 1);
+
+        // It is there at once, but the limit was reached before.
+        seen = installMediaTools();
+        assertTimedOut(await convertReachingLimit(), 'while decoding frame 1');
+        assert.equal(seen.imagesClosed, 2);
+
+        // It never arrives: a closed decoder refuses it. An unhandled rejection would fail this test.
+        let refuse;
+        installMediaTools({
+            answers: {
+                decode: (answer, frame) => (frame === 1
+                    ? new Promise((_resolve, reject) => { refuse = reject; })
+                    : answer()),
+            },
+        });
+        assertTimedOut(await convertReachingLimit(), 'while decoding frame 1');
+        refuse(new Error('The decoder was closed'));
+        await withoutTimers();
+    }));
+});
+
+test('a still picture whose step starts when its limit is reached fails at once', async () => {
+    await withStoppedClock(advance => withHeldTimers(async (held) => {
+        const reachingLimit = () => { advance(usualLimits.stillDeadlineMs); return NEVER(); };
+        for (const [name, step, closed] of [['bitmap', 'decoding', 0], ['convertToBlob', 'drawing', 1]]) {
+            const seen = installMediaTools({ videoTools: false, answers: { [name]: reachingLimit } });
+            let ended = false;
+            const conversion = convert().finally(() => { ended = true; });
+            conversion.catch(() => {});
+            await withoutTimers();
+            const endedAtOnce = ended;
+
+            await assert.rejects(conversion, new RegExp(`time limit reached while ${step} the still picture`));
+            assert.equal(endedAtOnce, true);
+            assert.equal(seen.bitmapsClosed, closed);
+            assert.equal(held.length, 0);
+        }
+
+        // A bitmap that arrives after that is closed once.
+        const seen = installMediaTools({
+            videoTools: false,
+            answers: { bitmap: (answer) => { advance(usualLimits.stillDeadlineMs); return answer(); } },
+        });
+        await assert.rejects(convert(), /time limit reached while decoding the still picture/);
+        await withoutTimers();
+        assert.equal(seen.bitmapsClosed, 1);
+    }));
 });
 
 test('a conversion whose flush ends after the time limit is not built into a video', async () => {
@@ -736,32 +905,28 @@ test('an encoder error during the wait for the queue ends the conversion with a 
 
 test('an encoder error ends the wait for the queue before the pause timer runs', async () => {
     limitVideoPath(5000);
-    const timer = globalThis.setTimeout;
-    const pauses = [];
     let encoder;
     const seen = installMediaTools({
         onEncode: (current, count) => {
             encoder = current;
             if (count !== 3) return;
             current.encodeQueueSize = 20;
-            timer(() => current.fail(new Error('The encoder broke while the tab was hidden')), 10);
+            setTimeout(() => current.fail(new Error('The encoder broke while the tab was hidden')), 10);
         },
     });
-    // Holds every timer without a delay, as a hidden tab delays the pause.
-    globalThis.setTimeout = (callback, ms, ...args) => (ms === 0 ? pauses.push(callback) : timer(callback, ms, ...args));
-    try {
-        const result = await convert();
+    await withHeldTimers(async (held) => {
+        try {
+            const result = await convert();
 
-        assert.equal(pauses.length, 1);
-        assertStill(result, 'encode-failed', true);
-        assert.match(result.error.message, /broke while the tab was hidden/);
-        assert.equal(seen.decodersClosed, 1);
-    } finally {
-        globalThis.setTimeout = timer;
-        // Ends the wait of a conversion that missed the error.
-        if (encoder) encoder.encodeQueueSize = 0;
-        pauses.forEach(release => release());
-    }
+            assert.equal(held.length, 1);
+            assertStill(result, 'encode-failed', true);
+            assert.match(result.error.message, /broke while the tab was hidden/);
+            assert.equal(seen.decodersClosed, 1);
+        } finally {
+            // Ends the wait of a conversion that missed the error.
+            if (encoder) encoder.encodeQueueSize = 0;
+        }
+    });
 });
 
 test('a queue that never empties is ended by the time limit', async () => {
@@ -786,7 +951,6 @@ test('a queue that never empties is ended by the time limit', async () => {
 
 test("the time limit ends a pause for the encoder's queue whose timer does not run", async () => {
     limitVideoPath(100);
-    const pauses = [];
     let encoder;
     const seen = installMediaTools({
         onEncode: (current, count) => {
@@ -794,21 +958,19 @@ test("the time limit ends a pause for the encoder's queue whose timer does not r
             if (count === 3) current.encodeQueueSize = 20;
         },
     });
-    // Holds every timer without a delay, as a hidden tab delays the pause.
-    globalThis.setTimeout = (callback, ms, ...args) => (ms === 0 ? pauses.push(callback) : realTimeout(callback, ms, ...args));
-    try {
-        const result = await convert();
+    await withHeldTimers(async (held) => {
+        try {
+            const result = await convert();
 
-        assert.equal(pauses.length, 1);
-        assertTimedOut(result, "while the encoder's queue was full at frame 2");
-        assert.equal(encoder.state, 'closed');
-        assert.equal(seen.decodersClosed, 1);
-    } finally {
-        globalThis.setTimeout = realTimeout;
-        // Ends the wait of a conversion that has no limit on its pause.
-        if (encoder) encoder.encodeQueueSize = 0;
-        pauses.forEach(release => release());
-    }
+            assert.equal(held.length, 1);
+            assertTimedOut(result, "while the encoder's queue was full at frame 2");
+            assert.equal(encoder.state, 'closed');
+            assert.equal(seen.decodersClosed, 1);
+        } finally {
+            // Ends the wait of a conversion that has no limit on its pause.
+            if (encoder) encoder.encodeQueueSize = 0;
+        }
+    });
 });
 
 // ---------------------------------------------------------------- the frame rate and the size
