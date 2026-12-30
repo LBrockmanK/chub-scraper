@@ -7,7 +7,7 @@ import { test, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
 import * as avifModule from '../avif.js';
 import {
-    simulate, runImport, assertNothingWrittenOver, chubCard, png, avif, textBytes, cardAddress,
+    simulate, runImport, assertNothingWrittenOver, chubCard, bobWith, png, avif, textBytes, cardAddress,
     galleryOf, galleryPicture, markerOf, REQUEST_HEADERS,
 } from './helpers/simulated-sillytavern.js';
 import { installMediaTools, removeMediaTools, STILL_BYTES } from './helpers/media-tools.js';
@@ -16,8 +16,6 @@ const PICTURE = 'https://pictures.test/portrait.png';
 const SECOND_ADDRESS = 'https://pictures.test/second.png';
 const CLIP = 'https://pictures.test/clip.avif';
 
-/** One character named Bob whose first message shows the pictures at these addresses. */
-const bobWith = (...addresses) => [{ name: 'Bob', card: chubCard({ first_mes: addresses.map(address => `<img src="${address}">`).join(' ') }) }];
 const uploadedNames = world => world.uploads.map(({ name, format }) => `${name}.${format}`);
 
 afterEach(() => {
@@ -157,6 +155,18 @@ test('an empty download is not saved, and the same picture is saved from another
     const world = await importWithBadFirstAnswer({ type: 'image/png' });
 
     assert.equal(world.copiesOf(new Uint8Array()), 0);
+
+    // An empty file that is already in the folder is no copy of the picture.
+    const withEmptyFile = simulate({
+        characters: bobWith(PICTURE, SECOND_ADDRESS),
+        files: { 'empty.png': new Uint8Array() },
+        web: { [PICTURE]: { type: 'image/png' }, [SECOND_ADDRESS]: { bytes: png('whole'), type: 'image/png' } },
+    });
+    await runImport(withEmptyFile);
+
+    assert.deepEqual(withEmptyFile.messagesOf('info'), ['2 added, 1 failed']);
+    assert.equal(withEmptyFile.copiesOf(new Uint8Array()), 1);
+    assert.equal(withEmptyFile.copiesOf(png('whole')), 1);
 });
 
 // --- The conversion ---
@@ -211,6 +221,61 @@ test('the log names the picture and the reason when the browser lacks the video 
 
 test('the log names the picture and the reason when the browser cannot decode AVIF',
     () => logNamesPictureAndReason({ decodesAvif: false }, 'avif-decode-unsupported'));
+
+/** The log lines that call the clip a still picture which a later import can improve. */
+const stillPictureLines = world => world.log.filter(({ kind, text }) => kind === 'warn' && text.includes(CLIP));
+
+test('the log names a clip that is skipped because its poster is already in the folder', async () => {
+    const world = simulate({ characters: bobWith(CLIP), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } });
+    installMediaTools({ videoTools: false });
+    const page = await runImport(world);
+    assert.equal(stillPictureLines(world).length, 1);
+
+    await page.click();
+    assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)', '2 skipped']);
+    assert.equal(stillPictureLines(world).length, 2);
+    assert.equal(world.messagesOf('warning').length, 1);
+});
+
+test('the log does not speak of a still picture when a finished conversion was found or the upload failed', async () => {
+    const source = avif('clip');
+    const finished = `from_the_other_import_${await markerOf(source)}.webm`;
+    const clipOnly = { characters: bobWith(CLIP), web: { [CLIP]: { bytes: source, type: 'image/avif' } } };
+    installMediaTools({ videoTools: false });
+
+    const found = simulate(clipOnly);
+    found.onWeb = (address) => {
+        if (address === CLIP) found.files.set(finished, textBytes('from the other import'));
+    };
+    await runImport(found);
+    assert.deepEqual(found.messages, [{ kind: 'info', text: '1 added, 1 skipped' }]);
+    assert.deepEqual(stillPictureLines(found), []);
+
+    const refused = simulate(clipOnly);
+    refused.failUpload = ({ filename }) => (filename === 'card' ? null : { status: 500 });
+    await runImport(refused);
+    assert.deepEqual(refused.messages, [{ kind: 'info', text: '1 added, 1 failed' }]);
+    assert.deepEqual(stillPictureLines(refused), []);
+});
+
+test('the message about posters gives only the reasons of posters that were saved', async () => {
+    const secondClip = 'https://pictures.test/second.avif';
+    const world = simulate({
+        characters: bobWith(CLIP, secondClip),
+        web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' }, [secondClip]: { bytes: avif('second'), type: 'image/avif' } },
+    });
+    // The two clips become posters for two reasons, and the upload of the first one fails.
+    installMediaTools({ videoTools: false });
+    world.onWeb = (address) => {
+        if (address === secondClip) installMediaTools({ decodesAvif: false });
+    };
+    world.failUpload = ({ filename }) => (filename.startsWith('first_message_01') ? { status: 500 } : null);
+    await runImport(world);
+
+    assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only), 1 failed']);
+    assert.equal(world.messagesOf('warning').length, 1);
+    assert.match(world.messagesOf('warning')[0], /^1 animated clip.*\(avif-decode-unsupported\)/);
+});
 
 // --- A whole card ---
 

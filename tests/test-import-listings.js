@@ -69,6 +69,25 @@ test('a listing answer that is not a list stops the import before any upload', a
     assert.equal(world.messagesOf('error').length, 1);
 });
 
+test('a listing with an entry that is no name is a failed listing, at the start, before a save and at the end', async () => {
+    for (const entry of ['', null, 7, { name: 'card.png' }]) {
+        for (const wholeListings of [0, 1, 2]) {
+            const world = simulate({ files: { 'card.png': png('mine') } });
+            let listings = 0;
+            world.onList = () => (++listings > wholeListings ? jsonAnswer(200, [entry]) : null);
+            // The import lists the folder a last time only when an upload failed.
+            world.failUpload = () => ({ status: 500 });
+            await runImport(world);
+
+            assert.equal(listings, wholeListings + 1);
+            assert.equal(world.uploads.length, wholeListings === 2 ? 1 : 0);
+            assert.deepEqual(world.files, new Map([['card.png', png('mine')]]));
+            assert.equal(world.messages.length, 1);
+            assert.match(world.messagesOf('error')[0], /could not be listed.* 0 pictures/);
+        }
+    }
+});
+
 test('an empty gallery folder is not a failure', async () => {
     const world = simulate();
     await runImport(world);
@@ -117,6 +136,25 @@ test('a gallery entry without a picture address does not end the reading and is 
     assert.equal(world.names('gallery').length, 129);
     assert.equal(world.messagesOf('warning').length, 1);
     assert.match(world.messagesOf('warning')[0], /\b1 entry\b.*no picture address/);
+});
+
+test('the warning about entries without a picture address gives the higher count of the two hosts', async () => {
+    const withoutAddress = (count, total) => galleryEntries(0, total).fill({}, 0, count);
+    // The first host fails after its first page, and the second host reaches the end of its list.
+    for (const [first, second] of [[3, 1], [1, 3]]) {
+        const world = simulate({
+            gallery: {
+                [FIRST_HOST]: page => (page === 1 ? withoutAddress(first, 24) : jsonAnswer(500, {})),
+                [SECOND_HOST]: () => withoutAddress(second, 10),
+            },
+        });
+        await runImport(world);
+
+        assert.deepEqual(hostsAsked(world), [FIRST_HOST, FIRST_HOST, SECOND_HOST]);
+        const warnings = world.messagesOf('warning').filter(text => text.includes('no picture address'));
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /^3 entries\b/);
+    }
 });
 
 test('a failure on a later page keeps the pages already read and is reported', async () => {
@@ -182,6 +220,19 @@ test('a refused Chub gallery request gives a warning', async () => {
     assert.equal(world.messagesOf('warning').length, 1);
     assert.match(world.messagesOf('warning')[0], /gallery list.*503/);
     assert.deepEqual(world.names(), ['card.png']);
+
+    // No answer at all, neither directly nor through the proxy.
+    const unanswered = simulate();
+    unanswered.onWeb = (address) => {
+        if (address.includes('/api/gallery/project/')) throw new TypeError('Failed to fetch');
+    };
+    await runImport(unanswered);
+
+    assert.deepEqual(hostsAsked(unanswered), [FIRST_HOST, FIRST_HOST, SECOND_HOST, SECOND_HOST]);
+    assert.deepEqual(unanswered.galleryRequests().map(({ via }) => via), ['direct', 'proxy', 'direct', 'proxy']);
+    assert.equal(unanswered.messagesOf('warning').length, 1);
+    assert.match(unanswered.messagesOf('warning')[0], /gallery list may be incomplete/);
+    assert.deepEqual(unanswered.names(), ['card.png']);
 });
 
 test('an empty Chub gallery list gives no warning', async () => {

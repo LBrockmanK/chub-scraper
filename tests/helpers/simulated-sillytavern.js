@@ -27,10 +27,12 @@ const INDEX_ADDRESS = pathToFileURL(path.join(import.meta.dirname, '..', '..', '
 const UPLOAD_FORMATS = ['bmp', 'png', 'jpg', 'webp', 'jpeg', 'jfif', 'gif', 'mp4', 'avi', 'mov', 'wmv', 'flv',
     'webm', '3gp', 'mkv', 'mpg', 'mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'aiff'];
 
-// The listing filters by kind of media through type bits, not by MEDIA_EXTENSIONS.
+// The listing filters by kind of media through type bits, not by MEDIA_EXTENSIONS. It therefore
+// gives video files that the upload refuses.
 const LISTED_KINDS = [
     { bit: 1, formats: ['png', 'jpg', 'jpeg', 'jfif', 'gif', 'webp', 'bmp', 'svg', 'avif'] },
-    { bit: 2, formats: ['mp4', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp', 'mkv', 'mpg', 'mpeg', 'm4v', 'ogv'] },
+    { bit: 2, formats: ['mp4', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp', 'mkv', 'mpg', 'mpeg', 'm4v', 'ts', 'ogv',
+        'qt', '3g2', 'asf', 'f4v', 'mks', 'mk3d', 'm1v', 'm2v'] },
     { bit: 4, formats: ['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'aiff'] },
 ];
 
@@ -62,6 +64,11 @@ export function chubCard({ fullPath = 'maker/bob', id = 7, background, ...fields
     const chub = { full_path: fullPath, id };
     if (background) chub.background_image = background;
     return { ...fields, extensions: { chub } };
+}
+
+/** One character named Bob whose first message shows the pictures at these addresses. */
+export function bobWith(...addresses) {
+    return [{ name: 'Bob', card: chubCard({ first_mes: addresses.map(address => `<img src="${address}">`).join(' ') }) }];
 }
 
 /** Entries number `from` up to, not including, `to` of a Chub gallery list. */

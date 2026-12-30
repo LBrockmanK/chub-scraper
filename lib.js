@@ -385,6 +385,17 @@ export function appendHashMarker(filename, marker) {
     return `${base}_${marker}${ext}`;
 }
 
+/** Whether the stem of any of these filenames has this ending, in any letter case. */
+function someStemEndsWith(filenames, ending) {
+    const wanted = ending.toLowerCase();
+    for (const name of filenames) {
+        const dot = name.lastIndexOf('.');
+        const stem = dot === -1 ? name : name.slice(0, dot);
+        if (stem.toLowerCase().endsWith(wanted)) return true;
+    }
+    return false;
+}
+
 /**
  * Cross-run dedup for converted images.
  *
@@ -395,13 +406,7 @@ export function appendHashMarker(filename, marker) {
  * case does not matter, as in resolveCollision.
  */
 export function filenamesContainMarker(filenames, marker) {
-    const suffix = `_${marker}`.toLowerCase();
-    for (const name of filenames) {
-        const dot = name.lastIndexOf('.');
-        const stem = dot === -1 ? name : name.slice(0, dot);
-        if (stem.toLowerCase().endsWith(suffix)) return true;
-    }
-    return false;
+    return someStemEndsWith(filenames, `_${marker}`);
 }
 
 /**
@@ -421,11 +426,5 @@ export const POSTER_SUFFIX = '_poster';
  * rather than accumulating a new one on every import. Letter case does not matter.
  */
 export function filenamesContainPoster(filenames, marker) {
-    const suffix = `_${marker}${POSTER_SUFFIX}`.toLowerCase();
-    for (const name of filenames) {
-        const dot = name.lastIndexOf('.');
-        const stem = dot === -1 ? name : name.slice(0, dot);
-        if (stem.toLowerCase().endsWith(suffix)) return true;
-    }
-    return false;
+    return someStemEndsWith(filenames, `_${marker}${POSTER_SUFFIX}`);
 }

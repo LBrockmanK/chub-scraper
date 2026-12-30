@@ -5,16 +5,14 @@
 
 import { test, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
+import * as lib from '../lib.js';
 import {
-    simulate, runImport, assertNothingWrittenOver, chubCard, png, avif, textBytes, cardAddress, markerOf,
+    simulate, runImport, assertNothingWrittenOver, chubCard, bobWith, png, avif, textBytes, cardAddress, markerOf,
     galleryOf, galleryPicture, jsonAnswer, simulatedLockTool, failingLockTool,
 } from './helpers/simulated-sillytavern.js';
 import { installMediaTools, removeMediaTools, STILL_BYTES } from './helpers/media-tools.js';
 
 const CARD_PICTURE = png(cardAddress());
-
-/** One character named Bob whose first message shows the pictures at these addresses. */
-const bobWith = (...addresses) => [{ name: 'Bob', card: chubCard({ first_mes: addresses.map(address => `<img src="${address}">`).join(' ') }) }];
 
 /** `failUpload` for a world: the first upload of a picture of the first message fails. */
 function failFirstMessageOnce(failure) {
@@ -142,6 +140,48 @@ test('the lock is released when the import ends, also when it ends in an error',
     assert.deepEqual([locks.granted, locks.held.size], [2, 0]);
 });
 
+test('imports into two folders run at the same time', async () => {
+    const locks = simulatedLockTool();
+    const world = simulate({
+        locks,
+        characters: [{ name: 'Bob', card: chubCard() }, { name: 'Alice', card: chubCard({ fullPath: 'maker/alice', id: 8 }) }],
+        folders: { Alice: {} },
+    });
+    let mostHeld = 0;
+    world.onList = () => { mostHeld = Math.max(mostHeld, locks.held.size); };
+    const page = await world.openPage();
+    const secondWindow = page.openSecondWindow();
+    const bobs = page.click();
+    world.selected = 1;
+    await Promise.all([bobs, secondWindow.click()]);
+
+    assert.deepEqual([locks.granted, locks.refused, mostHeld], [2, 0, 2]);
+    assert.deepEqual(world.files, new Map([['card.png', CARD_PICTURE]]));
+    assert.deepEqual(world.folder('Alice'), new Map([['card.png', png(cardAddress('maker/alice'))]]));
+    assert.deepEqual(world.messagesOf('info'), ['1 added', '1 added']);
+});
+
+test('an import that finds the lock held sends no request, and can start once the lock is free', async () => {
+    const locks = simulatedLockTool();
+    const world = simulate({ locks });
+    // A first import shows the name of the folder's lock.
+    let lockName;
+    world.onList = () => { [lockName] = locks.held; };
+    const page = await runImport(world);
+    const sentBefore = world.requests.length;
+
+    locks.held.add(lockName);
+    await page.click();
+    assert.equal(locks.refused, 1);
+    assert.deepEqual(world.requests.slice(sentBefore), []);
+    assert.match(world.messages.at(-1).text, /already running/);
+
+    locks.held.delete(lockName);
+    await page.click();
+    assert.equal(locks.granted, 2);
+    assert.equal(world.messages.at(-1).text, '1 skipped');
+});
+
 test('a file that another writer saves during the import is not written over', async () => {
     const world = simulate({ gallery: { every: galleryOf(2) } });
     world.onWeb = (address) => {
@@ -163,6 +203,48 @@ test('a picture that another import saved meanwhile is not saved a second time',
 
     assert.equal(world.copiesOf(png(galleryPicture(0))), 1);
     assert.deepEqual(world.messagesOf('info'), ['2 added, 1 skipped']);
+});
+
+test('a finished conversion that another import saved meanwhile is not saved a second time', async () => {
+    const clip = 'https://pictures.test/clip.avif';
+    const source = avif('clip');
+    const finished = `from_the_other_import_${await markerOf(source)}.webm`;
+    const world = simulate({ characters: bobWith(clip), web: { [clip]: { bytes: source, type: 'image/avif' } } });
+    world.onWeb = (address) => {
+        if (address === clip) world.files.set(finished, textBytes('from the other import'));
+    };
+    installMediaTools();
+    await runImport(world);
+
+    assert.deepEqual(world.uploads.map(({ name }) => name), ['card']);
+    assert.deepEqual(world.names(), ['card.png', finished]);
+    assert.deepEqual(world.messages, [{ kind: 'info', text: '1 added, 1 skipped' }]);
+});
+
+test('the text for an upload is made after the listing before the save, and only for a picture that is saved', async () => {
+    const world = simulate({ gallery: { every: galleryOf(2) } });
+    // The card picture turns out to be there at the listing before its save.
+    world.onWeb = (address) => {
+        if (address === cardAddress()) world.files.set('from_the_other_import.png', CARD_PICTURE);
+    };
+    const makeText = globalThis.btoa;
+    const madeAfter = [];
+    globalThis.btoa = (binary) => {
+        madeAfter.push(world.requests.length);
+        return makeText(binary);
+    };
+    try {
+        await runImport(world);
+    } finally {
+        globalThis.btoa = makeText;
+    }
+
+    assert.equal(world.uploads.length, 2);
+    // The requests directly before and directly after each text was made.
+    assert.deepEqual(madeAfter.map(sent => [world.requests[sent - 1].url, world.requests[sent].url]), [
+        ['/api/images/list', '/api/images/upload'],
+        ['/api/images/list', '/api/images/upload'],
+    ]);
 });
 
 test('a picture whose only copy was removed during the import is saved again', async () => {
@@ -265,7 +347,57 @@ test('a finished conversion in another letter case is found, and the clip is not
     assert.deepEqual(world.messages, [{ kind: 'info', text: '1 added, 1 skipped' }]);
 });
 
+test('every kind of video file in the folder is listed, and none is read', async () => {
+    const clips = [...lib.VIDEO_EXTENSIONS].map((ext, i) => ({ ext, address: `https://pictures.test/${i}.avif`, bytes: avif(`clip ${i}`) }));
+    const files = {};
+    for (const { ext, bytes } of clips) files[`clip_${await markerOf(bytes)}${ext}`] = textBytes('earlier');
+    const world = simulate({
+        characters: bobWith(...clips.map(({ address }) => address)),
+        files,
+        web: Object.fromEntries(clips.map(({ address, bytes }) => [address, { bytes, type: 'image/avif' }])),
+    });
+    installMediaTools();
+    await runImport(world);
+
+    // A clip is skipped only when the listing gave its finished file.
+    assert.deepEqual(world.uploads.map(({ name }) => name), ['card']);
+    assert.deepEqual(world.messages, [{ kind: 'info', text: `1 added, ${clips.length} skipped` }]);
+    assert.deepEqual(world.requests.filter(({ url }) => url.startsWith('user/images/')), []);
+});
+
 // --- Uploads that fail ---
+
+test('the work of comparing names does not grow with the cube of the number of failed uploads', async () => {
+    async function comparisons(count) {
+        const clips = Array.from({ length: count }, (_, i) => `https://pictures.test/${i}.avif`);
+        const world = simulate({
+            characters: bobWith(...clips),
+            files: Object.fromEntries(clips.map((_, i) => [`old_${i}.webm`, textBytes('earlier')])),
+            web: Object.fromEntries(clips.map(address => [address, { bytes: avif(address), type: 'image/avif' }])),
+        });
+        world.failUpload = ({ filename }) => (filename === 'card' ? null : { status: 500 });
+        installMediaTools({ isAnimated: () => false });
+
+        const { toLowerCase } = String.prototype;
+        let calls = 0;
+        String.prototype.toLowerCase = function () {
+            calls++;
+            return toLowerCase.call(this);
+        };
+        try {
+            await runImport(world);
+        } finally {
+            String.prototype.toLowerCase = toLowerCase;
+        }
+        assert.deepEqual(world.messagesOf('info'), [`1 added, ${count} failed`]);
+        return calls;
+    }
+
+    // Twice the pictures are four times the pairs of a picture and a file, and eight times the
+    // work when each pair is also compared with every failed upload.
+    const growth = await comparisons(80) / await comparisons(40);
+    assert.ok(growth < 5, `the work grew by ${growth}`);
+});
 
 test('after a failed upload the same picture is saved from its second address', async () => {
     const [first, second] = ['https://pictures.test/a.png', 'https://pictures.test/b.png'];
@@ -345,6 +477,22 @@ test('a picture found at two addresses is saved once', async () => {
 
     assert.equal(world.copiesOf(picture.bytes), 1);
     assert.deepEqual(world.messagesOf('info'), ['2 added, 1 skipped']);
+});
+
+test('a picture with the bytes of a still picture that this import saved is not saved a second time', async () => {
+    const [clip, same] = ['https://pictures.test/clip.avif', 'https://pictures.test/same.png'];
+    // A final still picture, and then a poster.
+    for (const [mediaTools, detail] of [[{ isAnimated: () => false }, '1 as still frames'], [{ videoTools: false }, '1 poster only']]) {
+        const world = simulate({
+            characters: bobWith(clip, same),
+            web: { [clip]: { bytes: avif('clip'), type: 'image/avif' }, [same]: { bytes: STILL_BYTES, type: 'image/png' } },
+        });
+        installMediaTools(mediaTools);
+        await runImport(world);
+
+        assert.equal(world.copiesOf(STILL_BYTES), 1);
+        assert.deepEqual(world.messagesOf('info'), [`2 added (${detail}), 1 skipped`]);
+    }
 });
 
 test('a second import of the same card saves nothing', async () => {

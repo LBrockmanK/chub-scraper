@@ -177,7 +177,10 @@ async function listGalleryFolder(galleryFolder) {
         });
         if (!resp.ok || resp.status === PARTIAL_CONTENT) throw new Error(`status ${resp.status}`);
         const names = await resp.json();
-        if (!Array.isArray(names)) throw new Error('the answer is not a list');
+        // An entry that is no name would hide a file whose name is taken.
+        if (!Array.isArray(names) || !names.every(name => typeof name === 'string' && name !== '')) {
+            throw new Error('the answer is not a list of names');
+        }
         return names;
     } catch (err) {
         throw new GalleryListingError(err.message || String(err));
@@ -195,12 +198,9 @@ function newFolderRecord() {
         batchHashes: new Map(),
         /** Names of uploads that failed. SillyTavern may have left a part of a file under such a name. */
         failedUploads: new Set(),
+        /** The same names in lower case, for the test whether a file has one of them. */
+        failedUploadKeys: new Set(),
     };
-}
-
-function includesName(names, name) {
-    const wanted = name.toLowerCase();
-    return [...names].some(other => other.toLowerCase() === wanted);
 }
 
 /**
@@ -209,7 +209,7 @@ function includesName(names, name) {
  * read and hashed.
  */
 async function getExistingGalleryHashes(galleryFolder, record) {
-    const { fileHashes, unreadable, batchHashes, failedUploads } = record;
+    const { fileHashes, unreadable, batchHashes, failedUploadKeys } = record;
     const listed = new Set(await listGalleryFolder(galleryFolder));
 
     for (const file of [...fileHashes.keys()]) {
@@ -225,7 +225,7 @@ async function getExistingGalleryHashes(galleryFolder, record) {
         if (fileHashes.has(file)) continue;
         fileHashes.set(file, null);
         // What a failed upload left is no finished picture, so its hash says nothing.
-        if (includesName(failedUploads, file)) continue;
+        if (failedUploadKeys.has(file.toLowerCase())) continue;
         // Content-hash dedup only ever compares against files downloaded from Chub, and this
         // extension never downloads video (URL regex and MIME map only cover still formats), so
         // a video file's hash can never match anything. Skip the fetch-and-hash for it entirely —
@@ -251,6 +251,8 @@ async function downloadImage(url) {
     if (resp.status === PARTIAL_CONTENT) throw new Error(`Only a part of the picture was sent: ${url}`);
     const contentType = resp.headers.get('content-type') || '';
     const buffer = await resp.arrayBuffer();
+    // Refused before it is hashed, so that an empty file in the folder is never taken for a copy of it.
+    if (buffer.byteLength === 0) throw new Error(`The answer is empty: ${url}`);
     return { buffer, contentType };
 }
 
@@ -339,8 +341,8 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
     onProgress(`Found ${imageEntries.length} image(s). Checking existing gallery...`);
     await getExistingGalleryHashes(galleryFolder, record);
 
-    const { fileHashes, batchHashes, failedUploads } = record;
-    const finishedNames = () => new Set([...fileHashes.keys()].filter(name => !includesName(failedUploads, name)));
+    const { fileHashes, batchHashes, failedUploads, failedUploadKeys } = record;
+    const finishedNames = () => new Set([...fileHashes.keys()].filter(name => !failedUploadKeys.has(name.toLowerCase())));
     const sourceCounters = new Map();
 
     for (let i = 0; i < imageEntries.length; i++) {
@@ -370,8 +372,12 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
 
             let uploadBuffer = buffer;
             let uploadExt = sourceExt;
+            // Hash of the bytes that the saved file will hold. A video's is never
+            // compared, as in getExistingGalleryHashes.
+            let uploadHash = contentHash;
             let convertedKind = null;
             let isPoster = false;
+            let posterReason = null;
             if (convert) {
                 const conversion = await convertAvif(buffer, (frame, total) => {
                     onProgress(`Converting ${i + 1}/${imageEntries.length} (frame ${frame}/${total})...`);
@@ -379,24 +385,28 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
                 uploadBuffer = conversion.buffer;
                 uploadExt = conversion.ext;
                 convertedKind = conversion.kind;
+                uploadHash = convertedKind === 'video' ? null : await hashContent(uploadBuffer);
                 // A retryable still is a degradation, not an answer. It gets a poster
                 // marker so it never satisfies dedup, letting a later run in a capable
                 // browser convert the clip properly.
                 isPoster = conversion.retryable === true;
-                if (isPoster) {
-                    result.posterReasons.add(conversion.reason);
-                    console.warn(`[Chub Gallery] Only a still picture for now (${conversion.reason}), a later import can improve it: ${entry.url}`);
-                }
+                posterReason = conversion.reason;
             }
+            // Only for a poster that is in the folder, whether saved now or earlier.
+            const logPoster = () => console.warn(`[Chub Gallery] Only a still picture for now (${posterReason}), a later import can improve it: ${entry.url}`);
 
             // SillyTavern's upload writes over a file of the same name, so the
-            // folder is listed again as close to the upload as possible. The dedup
-            // test and the name then rest on what is there now.
-            const base64 = arrayBufferToBase64(uploadBuffer);
+            // folder is listed again directly before the upload. The dedup test and
+            // the name then rest on what is there now.
             await getExistingGalleryHashes(galleryFolder, record);
+            if (alreadyPresent()) {
+                result.skipped++;
+                continue;
+            }
             // At most one poster per source clip — otherwise a browser that can
             // never convert would add a fresh one on every import.
-            if (alreadyPresent() || (isPoster && filenamesContainPoster(finishedNames(), marker))) {
+            if (isPoster && filenamesContainPoster(finishedNames(), marker)) {
+                logPoster();
                 result.skipped++;
                 continue;
             }
@@ -413,21 +423,29 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
 
             const nameWithoutExt = filename.substring(0, filename.lastIndexOf('.'));
             const formatWithoutDot = uploadExt.substring(1);
+            const base64 = arrayBufferToBase64(uploadBuffer);
 
             try {
                 await uploadToGallery(base64, formatWithoutDot, galleryFolder, nameWithoutExt);
             } catch (err) {
                 failedUploads.add(filename);
+                failedUploadKeys.add(filename.toLowerCase());
                 throw err;
             }
             // Recorded only now, so that a picture whose upload failed is tried
             // again when a later address serves the same bytes.
-            fileHashes.set(filename, convert ? null : contentHash);
+            fileHashes.set(filename, uploadHash);
             batchHashes.set(contentHash, filename);
             result.added++;
-            if (convertedKind === 'video') result.converted++;
-            else if (isPoster) result.posters++;
-            else if (convertedKind === 'still') result.stills++;
+            if (convertedKind === 'video') {
+                result.converted++;
+            } else if (isPoster) {
+                result.posters++;
+                result.posterReasons.add(posterReason);
+                logPoster();
+            } else if (convertedKind === 'still') {
+                result.stills++;
+            }
         } catch (err) {
             if (err instanceof CorsProxyDisabledError || err instanceof GalleryListingError) throw err;
             console.error(`[Chub Gallery] Failed: ${entry.url}`, err);
@@ -438,8 +456,8 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
     result.unreadableFiles = record.unreadable.size;
     if (failedUploads.size > 0) {
         // A refused upload usually leaves nothing. Only a file that is there can be incomplete.
-        const listed = await listGalleryFolder(galleryFolder);
-        result.incompleteFiles = [...failedUploads].filter(name => includesName(listed, name));
+        const listed = new Set((await listGalleryFolder(galleryFolder)).map(name => name.toLowerCase()));
+        result.incompleteFiles = [...failedUploads].filter(name => listed.has(name.toLowerCase()));
         for (const name of result.incompleteFiles) {
             console.warn(`[Chub Gallery] The upload of ${name} failed, and the file it left may be incomplete.`);
         }
