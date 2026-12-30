@@ -1,13 +1,26 @@
-const SITE_CHROME_PATTERNS = [
-    'chub.ai/logo',
-    'chub.ai/favicon',
-    '/static/',
-    'google-analytics',
-    'googletagmanager',
-];
+const ANALYTICS_DOMAINS = ['google-analytics.com', 'googletagmanager.com'];
 
+function isOnDomain(host, domain) {
+    return host === domain || host.endsWith(`.${domain}`);
+}
+
+/**
+ * Whether an address belongs to Chub's own pages or to an analytics service, and
+ * not to a card. The host decides, so that a picture on another host is never
+ * taken for one of them. A relative address was written for Chub's pages, so it
+ * is judged as an address on chub.ai.
+ */
 export function isSiteChrome(url) {
-    return SITE_CHROME_PATTERNS.some(pat => url.includes(pat));
+    let parsed;
+    try {
+        parsed = new URL(url, 'https://chub.ai/');
+    } catch {
+        return false;
+    }
+    const { hostname, pathname } = parsed;
+    if (ANALYTICS_DOMAINS.some(domain => isOnDomain(hostname, domain))) return true;
+    return isOnDomain(hostname, 'chub.ai')
+        && (pathname.startsWith('/logo') || pathname.startsWith('/favicon') || pathname.includes('/static/'));
 }
 
 export function extractImagesFromHtml(html, fieldName) {
@@ -83,6 +96,23 @@ export function galleryImageUrlsFromResponse(response) {
         .map(node => node?.primary_image_path)
         .filter(url => typeof url === 'string' && url.length > 0);
 }
+
+/**
+ * The number of entries in a Chub gallery response, with those that have no
+ * picture address, or null when the response holds no list at all.
+ * @param {object} response Parsed gallery response.
+ * @returns {number|null}
+ */
+export function galleryEntryCount(response) {
+    if (Array.isArray(response?.nodes)) return response.nodes.length;
+    if (Array.isArray(response?.data?.nodes)) return response.data.nodes.length;
+    return null;
+}
+
+/** Bounds for the reading of Chub's gallery list, so that a list without an end cannot hold an import. */
+export const GALLERY_LIMITS = {
+    maxPages: 100,          // for each host
+};
 
 export function extractRawImageUrls(node, galleryImageUrls = []) {
     const images = [];
@@ -194,6 +224,25 @@ export function guessExtension(url, contentType, buffer) {
     return extFromMagicBytes(buffer) || '.bin';
 }
 
+/**
+ * The format of a download, or '.bin' for content of unknown type.
+ *
+ * An error page can stand at a picture's address. When an answer declares a type
+ * that is no picture type, the address therefore says nothing about the content,
+ * and only the leading bytes decide. An address that ends in .svg is the one
+ * exception: an SVG has no leading bytes to read and is often served as plain
+ * text, so it keeps its address unless the answer calls itself HTML or JSON.
+ */
+export function contentExtension(url, contentType, buffer) {
+    const declared = (contentType || '').split(';')[0].trim().toLowerCase();
+    const keptByAddress = guessExtension(url, '') === '.svg'
+        && declared !== 'text/html' && declared !== 'application/json';
+    if (declared && !declared.startsWith('image/') && !keptByAddress) {
+        return guessExtension('', '', buffer);
+    }
+    return guessExtension(url, contentType, buffer);
+}
+
 const SINGULAR_SOURCES = new Set(['avatar', 'card', 'background']);
 
 export function generateFilename(source, sourceCounters, ext) {
@@ -205,16 +254,84 @@ export function generateFilename(source, sourceCounters, ext) {
     return `${source}_${String(count).padStart(2, '0')}${ext}`;
 }
 
-export function resolveCollision(filename, existingNames, contentHash) {
-    if (!existingNames.has(filename)) return filename;
+/**
+ * The first free name for a file. Two names that differ only in letter case are
+ * one file on Windows, so such a name counts as taken.
+ *
+ * @param {string} filename The name to use when it is free.
+ * @param {Set<string>} existingNames Names that are taken.
+ * @param {string} contentHash Hash of the source bytes.
+ * @param {string} [ending] The end of a converted file's stem: its marker, with the
+ *     poster ending where there is one. The number goes before it, because the
+ *     dedup tests read the marker at the end of the stem.
+ */
+export function resolveCollision(filename, existingNames, contentHash, ending = '') {
+    const taken = new Set([...existingNames].map(name => name.toLowerCase()));
+    const isFree = name => !taken.has(name.toLowerCase());
+    if (isFree(filename)) return filename;
+
     const dotIdx = filename.lastIndexOf('.');
-    const base = filename.substring(0, dotIdx);
+    const stem = filename.substring(0, dotIdx);
     const ext = filename.substring(dotIdx);
-    return `${base}_${contentHash.substring(0, 8)}${ext}`;
+    let base = stem.substring(0, stem.length - ending.length);
+    if (!ending) {
+        base = `${stem}_${contentHash.substring(0, 8)}`;
+        if (isFree(`${base}${ext}`)) return `${base}${ext}`;
+    }
+    for (let number = 2; ; number++) {
+        const name = `${base}_${number}${ending}${ext}`;
+        if (isFree(name)) return name;
+    }
+}
+
+const MAX_NAME_BYTES = 255;
+
+/**
+ * A gallery folder's name as SillyTavern stores it. Its listing and its upload
+ * pass the name through the package sanitize-filename; its file route does not,
+ * so a read address needs the stored name.
+ *
+ * This copies sanitize-filename 1.6.3, which SillyTavern 1.19.1 uses: the five
+ * replacements in their order, then a cut at 255 bytes of UTF-8 that splits no
+ * character.
+ */
+export function galleryFolderOnDisk(name) {
+    const sanitized = name
+        .replace(/[/?<>\\:*|"]/g, '')
+        .replace(/[\x00-\x1f\x80-\x9f]/g, '')
+        .replace(/^\.+$/, '')
+        .replace(/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i, '')
+        .replace(/[. ]+$/, '');
+
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    let kept = '';
+    for (const character of sanitized) {
+        bytes += encoder.encode(character).length;
+        if (bytes > MAX_NAME_BYTES) break;
+        kept += character;
+    }
+    return kept;
 }
 
 /**
- * Extensions SillyTavern's MEDIA_EXTENSIONS allowlist accepts (src/constants.js).
+ * SillyTavern 1.19.1 decodes the address of a file twice. A part without '%'
+ * reads the same after one decoding and after two, so only a part that holds
+ * one is encoded a second time.
+ */
+function encodeAddressPart(part) {
+    const encoded = encodeURIComponent(part);
+    return part.includes('%') ? encodeURIComponent(encoded) : encoded;
+}
+
+/** The address at which SillyTavern serves a file of a gallery folder. */
+export function galleryFileAddress(folder, file) {
+    return `user/images/${encodeAddressPart(galleryFolderOnDisk(folder))}/${encodeAddressPart(file)}`;
+}
+
+/**
+ * Extensions SillyTavern's MEDIA_EXTENSIONS allowlist accepts (src/constants.js),
+ * copied from SillyTavern 1.19.1.
  *
  * Only /api/images/upload gates on this list — it validates the `format` field
  * against it, so anything absent is rejected outright. Notably absent: avif, svg.
@@ -227,6 +344,7 @@ export function resolveCollision(filename, existingNames, contentHash) {
 export const ST_MEDIA_EXTENSIONS = new Set([
     '.bmp', '.png', '.jpg', '.jpeg', '.jfif', '.gif', '.webp',
     '.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.3gp', '.mkv', '.mpg',
+    '.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.aiff',
 ]);
 
 /**
@@ -267,22 +385,28 @@ export function appendHashMarker(filename, marker) {
     return `${base}_${marker}${ext}`;
 }
 
+/** Whether the stem of any of these filenames has this ending, in any letter case. */
+function someStemEndsWith(filenames, ending) {
+    const wanted = ending.toLowerCase();
+    for (const name of filenames) {
+        const dot = name.lastIndexOf('.');
+        const stem = dot === -1 ? name : name.slice(0, dot);
+        if (stem.toLowerCase().endsWith(wanted)) return true;
+    }
+    return false;
+}
+
 /**
  * Cross-run dedup for converted images.
  *
  * A converted file's bytes never hash to its source's hash, so the source hash
  * rides along in the filename instead. The marker must end the stem (the part of
  * the filename before the final extension) — anything before an earlier dot in a
- * user-added file like `clip_a1b2c3d4.old.mp4` does not count as a match.
+ * user-added file like `clip_a1b2c3d4.old.mp4` does not count as a match. Letter
+ * case does not matter, as in resolveCollision.
  */
 export function filenamesContainMarker(filenames, marker) {
-    const suffix = `_${marker}`;
-    for (const name of filenames) {
-        const dot = name.lastIndexOf('.');
-        const stem = dot === -1 ? name : name.slice(0, dot);
-        if (stem.endsWith(suffix)) return true;
-    }
-    return false;
+    return someStemEndsWith(filenames, `_${marker}`);
 }
 
 /**
@@ -299,14 +423,8 @@ export const POSTER_SUFFIX = '_poster';
  * Whether a degraded poster already exists for this source.
  *
  * Checked so a browser that can never convert writes at most ONE poster per clip
- * rather than accumulating a new one on every import.
+ * rather than accumulating a new one on every import. Letter case does not matter.
  */
 export function filenamesContainPoster(filenames, marker) {
-    const suffix = `_${marker}${POSTER_SUFFIX}`;
-    for (const name of filenames) {
-        const dot = name.lastIndexOf('.');
-        const stem = dot === -1 ? name : name.slice(0, dot);
-        if (stem.endsWith(suffix)) return true;
-    }
-    return false;
+    return someStemEndsWith(filenames, `_${marker}${POSTER_SUFFIX}`);
 }
