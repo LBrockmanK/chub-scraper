@@ -81,6 +81,7 @@ test('the codec is probed again after a clip found none', async () => {
     });
 
     assertRetryableStill(await convert(avif), 'encode-failed');
+    assert.equal(probes.includes(true), true, 'no probe ran for the first clip');
     broken = false;
     assert.equal((await convert(avif)).kind, 'video');
     assert.equal(probes.includes(false), true, 'no probe ran for the second clip');
