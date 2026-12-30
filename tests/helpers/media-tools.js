@@ -30,7 +30,8 @@ let ownPage = null;
  * @param {boolean} [options.stillFails] True for a createImageBitmap that rejects.
  * @param {'whole'|'missing'|'no-2d-context'|'no-convertToBlob'} [options.offscreen] What the browser has
  *        of OffscreenCanvas.
- * @param {boolean} [options.canvasElement] True for a page that can make a canvas element.
+ * @param {boolean} [options.canvasElement] True for a page that can make a canvas element. A page that
+ *        is there already keeps everything else that it does.
  * @param {object} [options.answers] Replaces the answer of a waiting step: support, tracks, decode, probe,
  *        flush, bitmap, convertToBlob or toBlob. Each gets a function that gives the usual answer, and
  *        decode gets the frame index as well.
@@ -69,23 +70,27 @@ export function installMediaTools({
 
     if (canvasElement) {
         const before = globalThis.document;
-        globalThis.document = {
-            createElement(tag) {
-                if (tag !== 'canvas') throw new Error(`no stand-in for the element ${tag}`);
-                const element = {
-                    width: 300,
-                    height: 150,
-                    drawn: null,
-                    getContext: () => ({ drawImage(bitmap) { element.drawn = bitmap; } }),
-                    toBlob(callback, type) {
-                        answerOf('toBlob', () => callback(new Blob([ELEMENT_STILL_BYTES], { type })));
-                    },
-                };
-                seen.canvases.push(element);
-                return element;
-            },
+        // What the page does not do itself, it takes from the page that was there.
+        const page = Object.create(before ?? Object.prototype);
+        page.createElement = (tag) => {
+            if (tag !== 'canvas') {
+                if (before) return before.createElement(tag);
+                throw new Error(`no stand-in for the element ${tag}`);
+            }
+            const element = {
+                width: 300,
+                height: 150,
+                drawn: null,
+                getContext: () => ({ drawImage(bitmap) { element.drawn = bitmap; } }),
+                toBlob(callback, type) {
+                    answerOf('toBlob', () => callback(new Blob([ELEMENT_STILL_BYTES], { type })));
+                },
+            };
+            seen.canvases.push(element);
+            return element;
         };
-        ownPage = { page: globalThis.document, before };
+        globalThis.document = page;
+        ownPage = { page, before };
     }
 
     if (!videoTools) return seen;

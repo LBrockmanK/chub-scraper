@@ -9,7 +9,9 @@ import * as avif from '../avif.js';
 import {
     installMediaTools, removeMediaTools, NEVER, STILL_BYTES, ELEMENT_STILL_BYTES,
 } from './helpers/media-tools.js';
-import { assertNothingWrittenOver } from './helpers/simulated-sillytavern.js';
+import {
+    assertNothingWrittenOver, simulate, bobWith, avif as avifBytes,
+} from './helpers/simulated-sillytavern.js';
 
 globalThis.fetch = async () => { throw new Error('the conversion sends no request'); };
 // A conversion that ends in a still picture writes a warning with its error.
@@ -23,7 +25,8 @@ afterEach(() => {
     assertNothingWrittenOver();
 });
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const realTimeout = setTimeout;
+const sleep = ms => new Promise(resolve => realTimeout(resolve, ms));
 
 /** Answers as usual, `ms` milliseconds late. */
 const after = ms => answer => sleep(ms).then(answer);
@@ -65,6 +68,33 @@ async function withClock(run) {
         return await run(ms => { ahead += ms; });
     } finally {
         Date.now = clock;
+    }
+}
+
+/**
+ * Runs `run` with a clock that stands still until `run` moves it, so that an answer can arrive at
+ * exactly a limit. Every timer fires a second late, as in a hidden tab.
+ */
+async function withStoppedClock(run) {
+    const clock = Date.now;
+    let now = clock();
+    Date.now = () => now;
+    globalThis.setTimeout = (callback, ms, ...args) => realTimeout(callback, ms + 1000, ...args);
+    try {
+        return await run(ms => { now += ms; });
+    } finally {
+        Date.now = clock;
+        globalThis.setTimeout = realTimeout;
+    }
+}
+
+/** Runs `run` with an instance of the module of its own, which no other test has used. */
+async function withOwnInstance(name, run) {
+    const module = await import(`../avif.js?${name}`);
+    try {
+        await run(module);
+    } finally {
+        Object.assign(module.AVIF_LIMITS, usualLimits);
     }
 }
 
@@ -285,104 +315,306 @@ test('the time limit ends a conversion in the final flush', async () => {
 });
 
 test('a codec probe that never returns is ended by the time limit, and the next clip probes again', async () => {
-    // An instance of its own, which no earlier test has left a remembered probe in.
-    const fresh = await import('../avif.js?codec-probe');
-    const usual = fresh.AVIF_LIMITS.deadlineMs;
-    fresh.AVIF_LIMITS.deadlineMs = 100;
     let probes = 0;
     const counted = answer => { probes++; return answer(); };
-    installMediaTools({ answers: { probe: () => { probes++; return NEVER(); } } });
-    assertTimedOut(await convert(fresh), 'in the codec probe');
-    assert.equal(probes, 1);
+    await withOwnInstance('codec-probe', async (fresh) => {
+        fresh.AVIF_LIMITS.deadlineMs = 100;
+        installMediaTools({ answers: { probe: () => { probes++; return NEVER(); } } });
+        assertTimedOut(await convert(fresh), 'in the codec probe');
+        assert.equal(probes, 1);
 
-    fresh.AVIF_LIMITS.deadlineMs = usual;
-    installMediaTools({ answers: { probe: counted } });
-    assert.equal((await convert(fresh)).kind, 'video');
-    assert.equal(probes, 2);
+        // Long enough for a probe that answers, and short enough for a regression that still waits.
+        fresh.AVIF_LIMITS.deadlineMs = 1000;
+        installMediaTools({ answers: { probe: counted } });
+        assert.equal((await convert(fresh)).kind, 'video');
+        assert.equal(probes, 2);
+    });
 
     // A probe that succeeds after the limit on the clock, before the timer has run.
-    const other = await import('../avif.js?late-codec-probe');
-    probes = 0;
-    await withClock(async (advance) => {
-        const late = lateOnClock(advance, PAST_VIDEO_LIMIT);
-        const seen = installMediaTools({ answers: { probe: answer => late(() => counted(answer)) } });
+    await withOwnInstance('late-codec-probe', async (other) => {
+        probes = 0;
+        await withClock(async (advance) => {
+            const late = lateOnClock(advance, PAST_VIDEO_LIMIT);
+            const seen = installMediaTools({ answers: { probe: answer => late(() => counted(answer)) } });
 
-        assertTimedOut(await convert(other), 'in the codec probe');
-        assert.equal(seen.encoders.length, 0);
-        assert.equal(seen.encoded, 0);
-        assert.equal(probes, 1);
+            assertTimedOut(await convert(other), 'in the codec probe');
+            assert.equal(seen.encoders.length, 0);
+            assert.equal(seen.encoded, 0);
+            assert.equal(probes, 1);
+        });
+        installMediaTools({ answers: { probe: counted } });
+        assert.equal((await convert(other)).kind, 'video');
+        assert.equal(probes, 2);
     });
-    installMediaTools({ answers: { probe: counted } });
-    assert.equal((await convert(other)).kind, 'video');
-    assert.equal(probes, 2);
 });
 
-/** A codec probe whose every question waits until the test answers it. */
+/**
+ * A codec probe whose every question waits until the test answers it. `release` answers every open
+ * question with "supported", and every later one at once, so that no conversion and no timer of its
+ * limit outlives a test that failed.
+ */
 function heldProbe() {
     const questions = [];
-    const probe = () => new Promise(resolve => questions.push(supported => resolve({ supported })));
-    return { questions, probe };
+    let released = false;
+    const probe = () => new Promise((resolve) => {
+        const answer = supported => resolve({ supported });
+        if (released) answer(true);
+        else questions.push(answer);
+    });
+    const release = () => {
+        released = true;
+        questions.forEach(answer => answer(true));
+    };
+    return { questions, probe, release };
 }
 
 /**
  * Starts the conversions A and B, which wait for one codec probe, A with the shorter limit, and lets
- * the limit end A.
+ * the limit end A. The limit of the conversions that the test starts next is a second.
  */
-async function abandonSharedProbe(module) {
-    const { questions, probe } = heldProbe();
+async function abandonSharedProbe(module, { questions, probe }) {
     const seen = installMediaTools({ answers: { probe } });
     module.AVIF_LIMITS.deadlineMs = 100;
     const a = convert(module);
     module.AVIF_LIMITS.deadlineMs = 600;
     const b = convert(module);
-    module.AVIF_LIMITS.deadlineMs = usualLimits.deadlineMs;
+    module.AVIF_LIMITS.deadlineMs = 1000;
 
     assertTimedOut(await a, 'in the codec probe');
     assert.equal(questions.length, 1);
-    return { b, questions, seen };
+    return { b, seen };
 }
 
 test('a conversion that gives up on a codec probe leaves a newer probe in place', async () => {
-    const fresh = await import('../avif.js?newer-probe');
-    const { b, questions } = await abandonSharedProbe(fresh);
+    await withOwnInstance('newer-probe', async (fresh) => {
+        const held = heldProbe();
+        const { questions } = held;
+        try {
+            const { b } = await abandonSharedProbe(fresh, held);
 
-    // C probes again, and B gives up on the first probe while that second one still runs.
-    const c = convert(fresh);
-    await sleep(20);
-    assert.equal(questions.length, 2);
-    assertTimedOut(await b, 'in the codec probe');
+            // C probes again, and B gives up on the first probe while that second one still runs.
+            const c = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 2);
+            assertTimedOut(await b, 'in the codec probe');
 
-    // D waits for the probe of C and asks nothing itself.
-    const d = convert(fresh);
-    await sleep(20);
-    assert.equal(questions.length, 2);
-    questions[1](true);
-    assert.equal((await c).kind, 'video');
-    assert.equal((await d).kind, 'video');
+            // D waits for the probe of C and asks nothing itself.
+            const d = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 2);
+            questions[1](true);
+            assert.equal((await c).kind, 'video');
+            assert.equal((await d).kind, 'video');
+        } finally {
+            held.release();
+        }
+    });
 });
 
 test('a codec that was found stays when an abandoned probe answers that there is none', async () => {
-    const fresh = await import('../avif.js?found-codec');
-    const { b, questions, seen } = await abandonSharedProbe(fresh);
+    await withOwnInstance('found-codec', async (fresh) => {
+        const held = heldProbe();
+        const { questions } = held;
+        try {
+            const { b, seen } = await abandonSharedProbe(fresh, held);
 
-    const c = convert(fresh);
-    await sleep(20);
-    questions[1](true);
-    assert.equal((await c).kind, 'video');
+            const c = convert(fresh);
+            await sleep(20);
+            questions[1](true);
+            assert.equal((await c).kind, 'video');
 
-    // The first probe now refuses both of its candidates, within the limit of B.
-    questions[0](false);
-    await sleep(20);
-    questions[2](false);
-    const refused = await b;
-    assertStill(refused, 'encode-failed', true);
-    assert.match(refused.error.message, /No supported video encoder codec/);
+            // The first probe now refuses both of its candidates, within the limit of B.
+            questions[0](false);
+            await sleep(20);
+            questions[2](false);
+            const refused = await b;
+            assertStill(refused, 'encode-failed', true);
+            assert.match(refused.error.message, /No supported video encoder codec/);
 
-    // D uses the codec that C found and asks nothing.
-    fresh.AVIF_LIMITS.deadlineMs = 100;
-    assert.equal((await convert(fresh)).kind, 'video');
-    assert.equal(questions.length, 3);
-    assert.equal(seen.configs.at(-1).codec, 'vp09.00.10.08');
+            // D uses the codec that C found and asks nothing.
+            fresh.AVIF_LIMITS.deadlineMs = 100;
+            assert.equal((await convert(fresh)).kind, 'video');
+            assert.equal(questions.length, 3);
+            assert.equal(seen.configs.at(-1).codec, 'vp09.00.10.08');
+        } finally {
+            held.release();
+        }
+    });
+});
+
+test('an abandoned probe that answers that there is none leaves a newer running probe in place', async () => {
+    await withOwnInstance('late-none', async (fresh) => {
+        const held = heldProbe();
+        const { questions, probe } = held;
+        try {
+            installMediaTools({ answers: { probe } });
+            fresh.AVIF_LIMITS.deadlineMs = 100;
+            assertTimedOut(await convert(fresh), 'in the codec probe');
+
+            // C starts a probe of its own and waits for it.
+            fresh.AVIF_LIMITS.deadlineMs = 1000;
+            const c = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 2);
+
+            // The probe of A now refuses both of its candidates.
+            questions[0](false);
+            await sleep(20);
+            questions[2](false);
+            await sleep(20);
+
+            // D waits for the probe of C and asks nothing itself.
+            const d = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 3);
+            questions[1](true);
+            assert.equal((await c).kind, 'video');
+            assert.equal((await d).kind, 'video');
+        } finally {
+            held.release();
+        }
+    });
+});
+
+test('after a probe that gave no answer or found no codec, the next clip probes again', async () => {
+    await withOwnInstance('probe-again', async (fresh) => {
+        const held = heldProbe();
+        const { questions, probe } = held;
+        try {
+            installMediaTools({ answers: { probe } });
+            fresh.AVIF_LIMITS.deadlineMs = 100;
+            assertTimedOut(await convert(fresh), 'in the codec probe');
+
+            // Nothing else ran. The next clip does not wait for the probe of the one before.
+            fresh.AVIF_LIMITS.deadlineMs = 1000;
+            const next = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 2);
+
+            // It finds no codec, within the limit.
+            questions[1](false);
+            await sleep(20);
+            questions[2](false);
+            assert.match((await next).error.message, /No supported video encoder codec/);
+
+            const last = convert(fresh);
+            await sleep(20);
+            assert.equal(questions.length, 4);
+            questions[3](true);
+            assert.equal((await last).kind, 'video');
+        } finally {
+            held.release();
+        }
+    });
+});
+
+test('a codec that one conversion got in time stays when another got it too late', async () => {
+    await withOwnInstance('in-time-and-late', async (fresh) => {
+        const held = heldProbe();
+        const { questions, probe } = held;
+        try {
+            await withStoppedClock(async (advance) => {
+                installMediaTools({ answers: { probe } });
+                fresh.AVIF_LIMITS.deadlineMs = 1000;
+                const short = convert(fresh);
+                fresh.AVIF_LIMITS.deadlineMs = 5000;
+                const long = convert(fresh);
+                await sleep(20);
+                assert.equal(questions.length, 1);
+
+                advance(1000);
+                questions[0](true);
+                assertTimedOut(await short, 'in the codec probe');
+                assert.equal((await long).kind, 'video');
+
+                const next = convert(fresh);
+                await sleep(20);
+                assert.equal(questions.length, 1);
+                assert.equal((await next).kind, 'video');
+            });
+        } finally {
+            held.release();
+        }
+    });
+});
+
+// ---------------------------------------------------------------- exactly at a limit
+
+test('a track list that arrives exactly at the time limit is too late, and one just before it counts', async () => {
+    await withStoppedClock(async (advance) => {
+        const limit = usualLimits.deadlineMs;
+        let seen = installMediaTools({
+            isAnimated: () => false, answers: { tracks: lateOnClock(advance, limit) },
+        });
+        assertTimedOut(await convert(), 'in the wait for the track list');
+        assert.equal(seen.decodersClosed, 1);
+
+        seen = installMediaTools({
+            isAnimated: () => false, answers: { tracks: lateOnClock(advance, limit - 1) },
+        });
+        assertStill(await convert(), 'not-animated', false);
+    });
+});
+
+test('a still picture that arrives exactly at its limit is too late, and one just before it counts', async () => {
+    await withStoppedClock(async (advance) => {
+        const limit = usualLimits.stillDeadlineMs;
+        for (const [name, step] of [['bitmap', 'decoding'], ['convertToBlob', 'drawing']]) {
+            let seen = installMediaTools({
+                videoTools: false, answers: { [name]: lateOnClock(advance, limit) },
+            });
+            await assert.rejects(convert(), new RegExp(`time limit reached while ${step} the still picture`));
+            assert.equal(seen.bitmapsClosed, 1);
+
+            seen = installMediaTools({
+                videoTools: false, answers: { [name]: lateOnClock(advance, limit - 1) },
+            });
+            assert.deepEqual(new Uint8Array((await convert()).buffer), STILL_BYTES);
+            assert.equal(seen.bitmapsClosed, 1);
+        }
+    });
+});
+
+test('a codec probe that answers exactly at the time limit is too late, and one just before it counts', async () => {
+    let probes = 0;
+    const counted = answer => { probes++; return answer(); };
+    await withStoppedClock(async (advance) => {
+        const answering = ms => answer => lateOnClock(advance, ms)(() => counted(answer));
+
+        await withOwnInstance('probe-at-limit', async (fresh) => {
+            const seen = installMediaTools({ answers: { probe: answering(usualLimits.deadlineMs) } });
+            assertTimedOut(await convert(fresh), 'in the codec probe');
+            assert.equal(seen.encoders.length, 0);
+
+            // The codec was not remembered.
+            installMediaTools({ answers: { probe: counted } });
+            assert.equal((await convert(fresh)).kind, 'video');
+            assert.equal(probes, 2);
+        });
+
+        await withOwnInstance('probe-before-limit', async (fresh) => {
+            probes = 0;
+            installMediaTools({ answers: { probe: answering(usualLimits.deadlineMs - 1) } });
+            assert.equal((await convert(fresh)).kind, 'video');
+            assert.equal((await convert(fresh)).kind, 'video');
+            assert.equal(probes, 1);
+        });
+    });
+});
+
+test('a file is not built when the clock is exactly at the time limit, and is built just before it', async () => {
+    await withStoppedClock(async (advance) => {
+        // The clock moves in the report of the progress that directly precedes the build.
+        const convertMovingAtTheEnd = ms => within(avif.convertAvif(new ArrayBuffer(8), (frame, total) => {
+            if (frame === total) advance(ms);
+        }));
+
+        installMediaTools();
+        assertTimedOut(await convertMovingAtTheEnd(usualLimits.deadlineMs), 'before the file was built');
+
+        installMediaTools();
+        assert.equal((await convertMovingAtTheEnd(usualLimits.deadlineMs - 1)).kind, 'video');
+    });
 });
 
 test('a conversion whose flush ends after the time limit is not built into a video', async () => {
@@ -552,6 +784,33 @@ test('a queue that never empties is ended by the time limit', async () => {
     }
 });
 
+test("the time limit ends a pause for the encoder's queue whose timer does not run", async () => {
+    limitVideoPath(100);
+    const pauses = [];
+    let encoder;
+    const seen = installMediaTools({
+        onEncode: (current, count) => {
+            encoder = current;
+            if (count === 3) current.encodeQueueSize = 20;
+        },
+    });
+    // Holds every timer without a delay, as a hidden tab delays the pause.
+    globalThis.setTimeout = (callback, ms, ...args) => (ms === 0 ? pauses.push(callback) : realTimeout(callback, ms, ...args));
+    try {
+        const result = await convert();
+
+        assert.equal(pauses.length, 1);
+        assertTimedOut(result, "while the encoder's queue was full at frame 2");
+        assert.equal(encoder.state, 'closed');
+        assert.equal(seen.decodersClosed, 1);
+    } finally {
+        globalThis.setTimeout = realTimeout;
+        // Ends the wait of a conversion that has no limit on its pause.
+        if (encoder) encoder.encodeQueueSize = 0;
+        pauses.forEach(release => release());
+    }
+});
+
 // ---------------------------------------------------------------- the frame rate and the size
 
 test('frames longer than two seconds give a frame rate of at least 1', async () => {
@@ -583,4 +842,38 @@ test('a picture exactly at the size limit is converted', async () => {
     const result = await convert();
 
     assert.equal(result.kind, 'video');
+});
+
+// ---------------------------------------------------------------- a whole import
+
+test('a whole import works in a browser without OffscreenCanvas', async () => {
+    const clip = 'https://pictures.test/clip.avif';
+    const world = simulate({
+        characters: bobWith(clip), web: { [clip]: { bytes: avifBytes('clip'), type: 'image/avif' } },
+    });
+    const names = ['fetch', 'navigator', 'HTMLElement', 'toastr', 'SillyTavern', 'jQuery', 'MutationObserver'];
+    const before = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+    const consoleBefore = { ...console };
+    try {
+        const page = await world.openPage();
+        installMediaTools({ offscreen: 'missing', canvasElement: true });
+        await page.click();
+
+        assert.equal(world.copiesOf(ELEMENT_STILL_BYTES), 1);
+        assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)']);
+        assert.deepEqual(world.messagesOf('error'), []);
+        assert.deepEqual(world.log.filter(({ kind }) => kind === 'error'), []);
+
+        // Another gallery window gets a button of its own, which works.
+        await page.openSecondWindow().click();
+        assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)', '2 skipped']);
+    } finally {
+        removeMediaTools();
+        delete globalThis.document;
+        Object.assign(console, consoleBefore);
+        for (const [name, descriptor] of before) {
+            if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+            else delete globalThis[name];
+        }
+    }
 });

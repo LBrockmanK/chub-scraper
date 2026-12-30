@@ -66,16 +66,16 @@ function timeLimitError(step) {
 }
 
 /**
- * Fails when the clock has passed `deadline`. A browser delays the timers of a
+ * Fails when the clock has reached `deadline`. A browser delays the timers of a
  * hidden tab, so a timer alone does not hold the limit.
  */
 function checkDeadline(deadline, step) {
-    if (Date.now() > deadline) throw timeLimitError(step);
+    if (Date.now() >= deadline) throw timeLimitError(step);
 }
 
 /**
- * Waits for `pending`, but not past `deadline`, a moment on Date.now()'s clock.
- * An answer counts only when the clock has not passed the limit as it arrives,
+ * Waits for `pending`, but not until `deadline`, a moment on Date.now()'s clock.
+ * An answer counts only when the clock has not reached the limit as it arrives,
  * whether or not the timer has run by then.
  *
  * The browser's media tools take no abort signal, so the step itself runs on. A
@@ -95,7 +95,7 @@ async function withDeadline(deadline, pending, step, discard) {
     pending.then(value => { if (expired) discard?.(value); }, () => {});
     try {
         const value = await Promise.race([pending, limit]);
-        if (Date.now() > deadline) {
+        if (Date.now() >= deadline) {
             discard?.(value);
             throw timeLimitError(step);
         }
@@ -159,8 +159,12 @@ const PROGRESS_EVERY = 16;
 const FALLBACK_FRAME_DURATION_US = 33333; // ~30fps, only if a frame reports none
 
 let codecPromise = null;
-// A codec that a probe found within the limit. It is kept apart from the probe,
-// so that a late "no codec" of an abandoned probe cannot take it away.
+// The probe that conversions wait for: the promise that selectCodec returned.
+// Only codecWithin reads and writes it. selectCodec cannot clear it, so a late
+// "no codec" of an abandoned probe leaves a newer one in place.
+let runningProbe = null;
+// A codec that a probe answered within a conversion's limit. It is kept apart
+// from the probe, which another conversion with less time left may drop.
 let foundCodec = null;
 
 /**
@@ -203,17 +207,23 @@ async function selectCodec() {
 /** The codec for a clip: the one already found, or the answer of a probe before `deadline`. */
 async function codecWithin(deadline) {
     if (foundCodec) return foundCodec;
-    const answer = selectCodec();
-    // Read at once: this is the probe that the call above waits for.
-    const probe = codecPromise;
+    if (!runningProbe) {
+        // codecPromise may still hold an abandoned probe, which selectCodec
+        // would wait for again.
+        codecPromise = null;
+        runningProbe = selectCodec();
+    }
+    const probe = runningProbe;
+    // A probe that does not answer in time, or finds no codec, must not be
+    // remembered for the next clip. A newer one, started since, stays.
+    const drop = () => { if (runningProbe === probe) runningProbe = null; };
     try {
-        const codec = await withDeadline(deadline, answer, 'in the codec probe');
+        const codec = await withDeadline(deadline, probe, 'in the codec probe');
         if (codec) foundCodec = codec;
+        else drop();
         return codec;
     } catch (err) {
-        // A probe that does not answer in time must not be remembered for the next
-        // clip. Another clip may have started a newer one, which stays.
-        if (codecPromise === probe) codecPromise = null;
+        drop();
         throw err;
     }
 }
@@ -316,12 +326,12 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
             if (i % PROGRESS_EVERY === 0) onProgress?.(i + 1, frameCount);
             while (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
                 // An encoder error ends the pause at once: a hidden tab delays the timer.
-                await new Promise(resolve => {
+                const pause = new Promise(resolve => {
                     wakeQueueWait = resolve;
                     setTimeout(resolve, 0);
                 });
+                await withDeadline(deadline, pause, `while the encoder's queue was full at frame ${i}`);
                 if (encoderError) throw encoderError;
-                checkDeadline(deadline, `while the encoder's queue was full at frame ${i}`);
             }
         }
 
