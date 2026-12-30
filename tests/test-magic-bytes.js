@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { guessExtension } from '../lib.js';
+import { guessExtension, VIDEO_EXTENSIONS } from '../lib.js';
 
 const ascii = (text) => Array.from(text, c => c.charCodeAt(0));
 
@@ -127,5 +127,26 @@ describe('guessExtension reading an ftyp box', () => {
         // With no content type, an .avif address wins over PNG bytes.
         const png = toBuffer([0x89, ...ascii('PNG'), 0x0d, 0x0a, 0x1a, 0x0a, ...uint32(13)]);
         assert.equal(guessExtension('https://example.com/photo.avif', '', png), '.avif');
+    });
+});
+
+describe('guessExtension and video files', () => {
+    it('no download is given a video file name', () => {
+        const mp4 = toBuffer(ftyp('isom', ['isom', 'mp42']));
+        const webm = toBuffer([0x1a, 0x45, 0xdf, 0xa3, ...uint32(0), ...ascii('webm')]);
+        const videoAddresses = [...VIDEO_EXTENSIONS].map(ext => `https://example.com/clip${ext}`);
+        const downloads = [
+            ['https://example.com/blob', 'video/mp4', mp4],
+            ['https://example.com/blob', 'video/webm', webm],
+            ...videoAddresses.map(url => [url, '', toBuffer([])]),
+            ['https://example.com/blob', '', mp4],
+            ['https://example.com/blob', '', webm],
+            ['https://example.com/photo.png', 'video/webm', webm],
+        ];
+
+        for (const [url, contentType, buffer] of downloads) {
+            const ext = guessExtension(url, contentType, buffer);
+            assert.equal(VIDEO_EXTENSIONS.has(ext), false, `${url} as '${contentType}' is named ${ext}`);
+        }
     });
 });

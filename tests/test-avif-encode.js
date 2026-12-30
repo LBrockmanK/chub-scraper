@@ -72,7 +72,7 @@ class StubImageDecoder {
 
 /** Install the WebCodecs surface avif.js needs, then return the loaded module. */
 async function loadAvifWithStubs() {
-    const state = { encodedFrames: [], configured: null, framesConstructed: 0 };
+    const state = { encodedFrames: [], configured: null, frames: [] };
 
     globalThis.VideoFrame = class {
         constructor(source, init) {
@@ -83,7 +83,7 @@ async function loadAvifWithStubs() {
                     { name: 'InvalidStateError' },
                 );
             }
-            state.framesConstructed++;
+            state.frames.push(this);
             this.timestamp = init.timestamp;
             this.duration = init.duration;
             this.closed = false;
@@ -206,12 +206,15 @@ describe('encodeAnimation frame handling (via convertAvif)', () => {
             static async isTypeSupported() { return true; }
             constructor() { return decoder; }
         };
+        stubState.frames.length = 0;
 
         await avif.convertAvif(new ArrayBuffer(64));
 
         const unclosed = [...decoder._cache.values()].filter(img => !img.closed);
         assert.deepEqual(unclosed.map(i => i.index), [], 'every decoded image must be closed');
         assert.equal(decoder.closed, true, 'the decoder itself must be closed');
+        assert.equal(stubState.frames.length, 8, 'one frame is constructed for each frame of the clip');
+        assert.equal(stubState.frames.every(f => f.closed), true, 'every constructed frame must be closed');
     });
 
     it('derives encoder dimensions and framerate from the first decoded frame', async () => {
@@ -257,6 +260,7 @@ describe('encodeAnimation frame handling (via convertAvif)', () => {
         const result = await avif.convertAvif(new ArrayBuffer(64));
 
         assert.equal(result.kind, 'video');
+        assert.equal(result.reason, undefined);
         assert.equal(result.retryable, undefined);
     });
 
