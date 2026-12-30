@@ -15,7 +15,7 @@ import { buildWebM } from './webm.js';
 export const AVIF_LIMITS = {
     maxFrames: 1200,        // 37s at 32fps — nothing legitimately ships that as an image
     maxPixels: 4096 * 4096,
-    deadlineMs: 60000,      // per-image wall-clock budget
+    deadlineMs: 60000,      // wall-clock budget of the steps of the video path that wait
     stillDeadlineMs: 30000, // the still picture's own budget, so one picture cannot hold the import
 };
 
@@ -59,6 +59,14 @@ export function hasWebCodecs() {
     return typeof ImageDecoder !== 'undefined'
         && typeof VideoEncoder !== 'undefined'
         && typeof OffscreenCanvas !== 'undefined';
+}
+
+/**
+ * Fails when the clock has passed `deadline`. A browser delays the timers of a
+ * hidden tab, so a timer alone does not hold the limit.
+ */
+function checkDeadline(deadline, step) {
+    if (Date.now() > deadline) throw new Error(`AVIF time limit reached ${step}`);
 }
 
 /**
@@ -180,7 +188,7 @@ async function selectCodec() {
  * Decode every frame of an animated AVIF and re-encode it as WebM.
  * Throws on any failure; convertAvif turns that into a still frame.
  */
-async function encodeAnimation(decoder, track, onProgress) {
+async function encodeAnimation(decoder, track, deadline, onProgress) {
     const frameCount = track.frameCount;
 
     // Every frame index is decoded EXACTLY ONCE, including frame 0. Firefox's
@@ -202,17 +210,19 @@ async function encodeAnimation(decoder, track, onProgress) {
     const chunks = [];
 
     try {
-        const deadline = Date.now() + AVIF_LIMITS.deadlineMs;
         let timestampUs = 0;
 
         for (let i = 0; i < frameCount; i++) {
             if (encoderError) throw encoderError;
-            if (Date.now() > deadline) {
-                throw new Error(`AVIF conversion exceeded ${AVIF_LIMITS.deadlineMs}ms at frame ${i}`);
-            }
 
-            const { image } = await decoder.decode({ frameIndex: i });
+            const { image } = await withDeadline(
+                deadline,
+                decoder.decode({ frameIndex: i }),
+                `while decoding frame ${i}`,
+                late => late.image.close(),
+            );
             try {
+                checkDeadline(deadline, `at frame ${i}`);
                 if (i === 0) {
                     // The size limit is on the picture as decoded, before the trim.
                     const { displayWidth, displayHeight } = image;
@@ -227,7 +237,13 @@ async function encodeAnimation(decoder, track, onProgress) {
                     // Frames longer than two seconds would round to a rate of 0.
                     const framerate = Math.max(1, Math.round(1000000 / frameDurationUs));
 
-                    selected = await selectCodec();
+                    try {
+                        selected = await withDeadline(deadline, selectCodec(), 'in the codec probe');
+                    } catch (err) {
+                        // A probe that does not return must not be remembered for the next clip.
+                        codecPromise = null;
+                        throw err;
+                    }
                     if (!selected) throw new Error('No supported video encoder codec');
 
                     encoder = new VideoEncoder({
@@ -267,17 +283,21 @@ async function encodeAnimation(decoder, track, onProgress) {
             }
 
             if (i % PROGRESS_EVERY === 0) onProgress?.(i + 1, frameCount);
-            if (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
+            while (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
                 await new Promise(resolve => setTimeout(resolve, 0));
+                if (encoderError) throw encoderError;
+                checkDeadline(deadline, `while the encoder's queue was full at frame ${i}`);
             }
         }
 
         if (!encoder) throw new Error('AVIF reported frames but none were decoded');
 
-        await encoder.flush();
+        await withDeadline(deadline, encoder.flush(), 'in the final flush');
         if (encoderError) throw encoderError;
 
         onProgress?.(frameCount, frameCount);
+        // Building the file has no wait that could be ended, so this is the last check.
+        checkDeadline(deadline, 'before the file was built');
         const webm = buildWebM({
             width,
             height,
@@ -327,12 +347,16 @@ export async function convertAvif(buffer, onProgress) {
     if (hasWebCodecs()) {
         let decoder = null;
         try {
-            if (await ImageDecoder.isTypeSupported('image/avif')) {
+            const deadline = Date.now() + AVIF_LIMITS.deadlineMs;
+            const supported = await withDeadline(
+                deadline, ImageDecoder.isTypeSupported('image/avif'), 'in the test for AVIF support',
+            );
+            if (supported) {
                 decoder = new ImageDecoder({ data: buffer, type: 'image/avif' });
-                await decoder.tracks.ready;
+                await withDeadline(deadline, decoder.tracks.ready, 'in the wait for the track list');
                 const track = decoder.tracks.selectedTrack;
                 if (track?.animated && track.frameCount > 1) {
-                    return await encodeAnimation(decoder, track, onProgress);
+                    return await encodeAnimation(decoder, track, deadline, onProgress);
                 }
                 reason = 'not-animated';
                 retryable = false;

@@ -127,6 +127,215 @@ test('a still picture that never arrives is ended by the time limit of the still
     // The limit covers the whole step: two waits that each fit in it do not.
     installMediaTools({ videoTools: false, answers: { bitmap: after(60), convertToBlob: after(60) } });
     await assert.rejects(convert(), /time limit/);
+
+    // After a video path that the 60 second limit ended.
+    avif.AVIF_LIMITS.deadlineMs = 300;
+    seen = installMediaTools({ answers: { tracks: NEVER, bitmap: NEVER } });
+    await assert.rejects(convert(), /time limit reached while decoding the still picture/);
+    assert.equal(seen.decodersClosed, 1);
+
+    // The limit counts from the start of the still step, not from the start of the conversion.
+    avif.AVIF_LIMITS.stillDeadlineMs = 200;
+    installMediaTools({ answers: { tracks: NEVER, bitmap: after(20) } });
+    assertStill(await convert(), 'encode-failed', true);
+});
+
+// ---------------------------------------------------------------- the 60 second limit
+
+/** Lets a test's conversion end in `ms` milliseconds. afterEach sets the usual limit back. */
+const limitVideoPath = ms => { avif.AVIF_LIMITS.deadlineMs = ms; };
+
+test('the time limit ends a conversion in the test for AVIF support', async () => {
+    limitVideoPath(100);
+    installMediaTools({ answers: { support: NEVER } });
+
+    assertStill(await convert(), 'encode-failed', true);
+});
+
+test('the time limit ends a conversion in the wait for the track list, and the decoder is closed', async () => {
+    limitVideoPath(100);
+    let seen = installMediaTools({ answers: { tracks: NEVER } });
+    assertStill(await convert(), 'encode-failed', true);
+    assert.equal(seen.decodersClosed, 1);
+
+    // One limit for the whole path: two waits that each fit in it do not.
+    seen = installMediaTools({ answers: { support: after(60), tracks: after(60) } });
+    assertStill(await convert(), 'encode-failed', true);
+    assert.equal(seen.decodes, 0);
+});
+
+test('the time limit ends a conversion while one frame is being decoded', async () => {
+    limitVideoPath(100);
+    installMediaTools({ answers: { decode: (answer, frame) => (frame === 2 ? NEVER() : answer()) } });
+
+    assertStill(await convert(), 'encode-failed', true);
+});
+
+test('the time limit ends a conversion in the final flush', async () => {
+    limitVideoPath(100);
+    installMediaTools({ answers: { flush: NEVER } });
+
+    assertStill(await convert(), 'encode-failed', true);
+});
+
+test('a codec probe that never returns is ended by the time limit, and the next clip probes again', async () => {
+    // An instance of its own, which no earlier test has left a remembered probe in.
+    const fresh = await import('../avif.js?codec-probe');
+    const usual = fresh.AVIF_LIMITS.deadlineMs;
+    fresh.AVIF_LIMITS.deadlineMs = 100;
+    installMediaTools({ answers: { probe: NEVER } });
+    assertStill(await convert(fresh), 'encode-failed', true);
+
+    fresh.AVIF_LIMITS.deadlineMs = usual;
+    installMediaTools();
+    assert.equal((await convert(fresh)).kind, 'video');
+});
+
+test('a conversion whose flush ends after the time limit is not built into a video', async () => {
+    const clock = Date.now;
+    let late = 0;
+    installMediaTools({
+        answers: {
+            flush: answer => {
+                late = avif.AVIF_LIMITS.deadlineMs + 1;
+                return answer();
+            },
+        },
+    });
+    Date.now = () => clock() + late;
+    try {
+        assertStill(await convert(), 'encode-failed', true);
+    } finally {
+        Date.now = clock;
+    }
+});
+
+test('a frame that arrives after the time limit is closed and not encoded', async () => {
+    // The third frame arrives after the limit has ended the wait for it.
+    limitVideoPath(200);
+    let arrival;
+    let seen = installMediaTools({
+        answers: {
+            decode: (answer, frame) => (frame === 2 ? (arrival = sleep(400).then(answer)) : answer()),
+        },
+    });
+    assertStill(await convert(), 'encode-failed', true);
+    await arrival;
+    assert.equal(seen.encoded, 2);
+    assert.equal(seen.imagesClosed, 3);
+
+    // The third frame arrives at once, but the clock has passed the limit. A browser
+    // delays the timers of a hidden tab, so the clock decides as well.
+    limitVideoPath(usualLimits.deadlineMs);
+    const clock = Date.now;
+    let late = 0;
+    seen = installMediaTools({
+        answers: {
+            decode: (answer, frame) => {
+                if (frame === 2) late = usualLimits.deadlineMs + 1;
+                return answer();
+            },
+        },
+    });
+    Date.now = () => clock() + late;
+    try {
+        assertStill(await convert(), 'encode-failed', true);
+    } finally {
+        Date.now = clock;
+    }
+    assert.equal(seen.encoded, 2);
+    assert.equal(seen.imagesClosed, 3);
+});
+
+test('the encoder and the decoder are closed when the time limit ends a conversion', async () => {
+    limitVideoPath(200);
+    for (const answers of [
+        { decode: (answer, frame) => (frame === 2 ? NEVER() : answer()) },
+        { flush: NEVER },
+    ]) {
+        const seen = installMediaTools({ answers });
+
+        assertStill(await convert(), 'encode-failed', true);
+
+        assert.deepEqual(seen.encoders.map(encoder => encoder.state), ['closed']);
+        assert.equal(seen.decodersClosed, 1);
+    }
+});
+
+// ---------------------------------------------------------------- the encoder's queue
+
+test('no frame is handed to the encoder while its queue is above 16', async () => {
+    limitVideoPath(2000);
+    const waits = [];
+    let encoder;
+    const seen = installMediaTools({
+        frames: 8,
+        onEncode: (current, count) => {
+            encoder = current;
+            if (count !== 3 && count !== 6) return;
+            current.encodeQueueSize = 20;
+            // Still above 16 over many pauses, then exactly 16, which is not above it.
+            waits.push(sleep(30)
+                .then(() => { current.encodeQueueSize = 17; })
+                .then(() => sleep(30))
+                .then(() => { current.encodeQueueSize = 16; }));
+        },
+    });
+    try {
+        const result = await convert();
+
+        assert.equal(seen.encodedAboveQueue, 0);
+        assert.equal(result.kind, 'video');
+        assert.equal(seen.encoded, 8);
+        assert.equal(waits.length, 2);
+    } finally {
+        if (encoder) encoder.encodeQueueSize = 0;
+        await Promise.all(waits);
+    }
+});
+
+test('an encoder error during the wait for the queue ends the conversion with a still picture', async () => {
+    limitVideoPath(5000);
+    let encoder;
+    const seen = installMediaTools({
+        onEncode: (current, count) => {
+            encoder = current;
+            if (count !== 3) return;
+            current.encodeQueueSize = 20;
+            // Set before the conversion's own pause, so it happens during that pause.
+            setTimeout(() => current.fail(new Error('The encoder broke while it was busy')), 0);
+        },
+    });
+    try {
+        const result = await convert();
+
+        assertStill(result, 'encode-failed', true);
+        assert.match(result.error.message, /broke while it was busy/);
+        assert.equal(seen.encoded, 3);
+    } finally {
+        // Ends the wait of a conversion that missed the error.
+        if (encoder) encoder.encodeQueueSize = 0;
+    }
+});
+
+test('a queue that never empties is ended by the time limit', async () => {
+    limitVideoPath(200);
+    let encoder;
+    const seen = installMediaTools({
+        onEncode: (current, count) => {
+            encoder = current;
+            if (count === 3) current.encodeQueueSize = 20;
+        },
+    });
+    try {
+        assertStill(await convert(), 'encode-failed', true);
+
+        assert.equal(seen.encoded, 3);
+        assert.equal(encoder.state, 'closed');
+    } finally {
+        // Ends the wait of a conversion that has no limit on it.
+        if (encoder) encoder.encodeQueueSize = 0;
+    }
 });
 
 // ---------------------------------------------------------------- the frame rate and the size
