@@ -50,10 +50,10 @@ describe('repository', () => {
 
     it('the use section of the README quotes the tooltip of the button', () => {
         // Each text index.js writes to the button's tooltip, except the disabled state's.
-        const assignments = /(classList\.add\('disabled'\);\s*)?btn\.title = (['"`])(.*?)\2;/g;
+        const assignments = /(classList\.add\((['"])disabled\2\);\s*)?btn\.title\s*=\s*(['"`])(.*?)\3;/g;
         const idle = [...read('index.js').matchAll(assignments)]
             .filter(match => !match[1])
-            .map(match => match[3]);
+            .map(match => match[4]);
         assert.equal(idle.length, 2, 'index.js no longer assigns the idle tooltip twice');
         const use = readmeSection('Use');
         for (const tooltip of idle) {

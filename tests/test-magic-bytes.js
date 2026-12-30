@@ -52,6 +52,8 @@ describe('guessExtension reading an ftyp box', () => {
 
     it('a size field of 1 reads the 64-bit size that follows', () => {
         assert.equal(fromBytes(ftypLarge('mif1', ['miaf', 'avif'])), '.avif');
+        // The major brand of an extended box counts, with no AVIF compatible brand.
+        assert.equal(fromBytes(ftypLarge('avif', ['mif1'])), '.avif');
         // The 64-bit size ends the box before an entry that follows it.
         assert.notEqual(fromBytes([...ftypLarge('mif1', ['miaf']), ...ascii('avif')]), '.avif');
         const sizeOne = (high, low, rest) => [...uint32(1), ...ascii('ftyp'), ...high, ...low, ...rest];
@@ -107,6 +109,12 @@ describe('guessExtension reading an ftyp box', () => {
         // Another box type with an avif brand in the same places.
         const free = [...uint32(20), ...ascii('free'), ...brands('avif', ['avif'])];
         assert.notEqual(fromBytes(free), '.avif');
+        // "ftyp" as the major brand does not make another box an ftyp box.
+        const namedFtyp = [...uint32(20), ...ascii('free'), ...brands('ftyp', ['avif'])];
+        assert.notEqual(fromBytes(namedFtyp), '.avif');
+        // The box type is case-sensitive.
+        const capitals = [...uint32(20), ...ascii('FTYP'), ...brands('avif', ['avif'])];
+        assert.notEqual(fromBytes(capitals), '.avif');
     });
 
     it('the content type and the address still come before the bytes', () => {
@@ -116,5 +124,8 @@ describe('guessExtension reading an ftyp box', () => {
         // Content type and address disagree: the content type wins.
         assert.notEqual(guessExtension('https://example.com/photo.avif', 'image/png', avif), '.avif');
         assert.equal(guessExtension('https://example.com/photo.png', 'image/avif', avif), '.avif');
+        // With no content type, an .avif address wins over MP4 bytes.
+        const mp4 = toBuffer(ftyp('isom', ['isom', 'mp42']));
+        assert.equal(guessExtension('https://example.com/photo.avif', '', mp4), '.avif');
     });
 });
