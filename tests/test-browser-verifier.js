@@ -37,14 +37,15 @@ afterEach(() => {
 });
 
 /**
- * A video element that loads and seeks at once, and reports the clip's duration and size.
+ * A video element that loads at once and reports the clip's duration and size.
  *
- * Two faults of a jump can be asked for. With `stallsSeek`, the jump never completes: the player
- * reports the requested time, as a real one does, and `seeked` does not arrive; `stallsSeek` is
- * called once the jump was asked for. With `clampsSeek`, the player cannot seek in the clip: it
- * stays at the start and `seeked` arrives.
+ * As a real player does, it reports the requested time as soon as a jump is asked for, and the jump
+ * ends later, with `seeked`. With `delaysSeek`, the jump does not end by itself: `delaysSeek` is
+ * called once the jump was asked for, with the function that ends it. A slow player calls that
+ * function late, and a stalled one never does. With `clampsSeek`, the player cannot seek in the clip:
+ * the jump ends at the start.
  */
-function videoElement({ stallsSeek, clampsSeek } = {}) {
+function videoElement({ delaysSeek = end => end(), clampsSeek } = {}) {
     let time = 0;
     const video = {
         duration: DURATION_MS / 1000,
@@ -53,8 +54,11 @@ function videoElement({ stallsSeek, clampsSeek } = {}) {
         set src(_address) { queueMicrotask(() => video.onloadedmetadata()); },
         get currentTime() { return time; },
         set currentTime(value) {
-            time = clampsSeek ? 0 : value;
-            queueMicrotask(stallsSeek ?? (() => video.onseeked()));
+            time = value;
+            queueMicrotask(() => delaysSeek(() => {
+                if (clampsSeek) time = 0;
+                video.onseeked();
+            }));
         },
     };
     return video;
@@ -75,12 +79,12 @@ const canvasElement = () => ({
  *        a file name that the server answers with the status 404.
  * @returns The addresses that were asked for.
  */
-function installBrowser({ missing, stallsSeek, clampsSeek, ...tools } = {}) {
+function installBrowser({ missing, delaysSeek, clampsSeek, ...tools } = {}) {
     installRecordingTools({
         frames: FRAMES, width: SIZE, height: SIZE, durationUs: FRAME_DURATION_US, isAnimated, ...tools,
     });
     globalThis.document = {
-        createElement: tag => (tag === 'video' ? videoElement({ stallsSeek, clampsSeek }) : canvasElement()),
+        createElement: tag => (tag === 'video' ? videoElement({ delaysSeek, clampsSeek }) : canvasElement()),
     };
     const asked = [];
     globalThis.fetch = async (address) => {
@@ -133,25 +137,42 @@ test('a clip that lost a frame in the encoder fails on the frame count', async (
     assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif')]), FRAMES - 1);
 });
 
-function assertFailsOnSeek(report) {
+/** `fault` is the words of the failure text that tell one fault of a jump from the other. */
+function assertFailsOnSeek(report, fault) {
     assert.equal(report.pass, false);
     const [{ failures }] = report.results;
     assert.equal(failures.length, 1, failures.join('; '));
     assert.equal(failures[0].startsWith('seek'), true, failures[0]);
+    assert.equal(failures[0].includes(fault), true, failures[0]);
 }
 
 test('a player that never finishes the jump fails on the seek', async (t) => {
     // The clock moves only here, so the verifier's three seconds pass without a wait.
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    installBrowser({ stallsSeek: () => t.mock.timers.tick(3000) });
+    installBrowser({ delaysSeek: () => t.mock.timers.tick(3000) });
 
-    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]));
+    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]), 'did not finish');
+});
+
+test('a player that finishes the jump just before the limit passes', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    installBrowser({
+        delaysSeek: (end) => {
+            t.mock.timers.tick(2999);
+            end();
+        },
+    });
+
+    const report = await verifyAvifConversion(BASE, [testCase('clip.avif')]);
+
+    assert.deepEqual(report.results[0].failures, []);
+    assert.equal(report.pass, true);
 });
 
 test('a player that jumps to another place fails on the seek', async () => {
     installBrowser({ clampsSeek: true });
 
-    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]));
+    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]), 'ended at');
 });
 
 test('the verifier asks only the address it was given', async () => {
