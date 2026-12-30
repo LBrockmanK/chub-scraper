@@ -7,10 +7,12 @@
  *   const { verifyAvifConversion } = await import('./tests/browser/verify-avif.js');
  *   await verifyAvifConversion('https://waking-up-naked-next-to-a-verry-happy-elf.pages.dev');
  *
- * Returns a report object; `pass` is true when every assertion held.
+ * Returns a report object; `pass` is true when every assertion held. A second argument replaces the
+ * list of cases.
  */
 
 import { convertAvif } from '../../avif.js';
+import { countSimpleBlocks } from '../helpers/ebml-reader.js';
 
 const CASES = [
     { file: 'g3.avif', expectFrames: 167, expectWidth: 608, expectHeight: 608, expectDurationMs: 5218.75 },
@@ -63,10 +65,10 @@ async function probeVideo(blob) {
     }
 }
 
-export async function verifyAvifConversion(baseUrl) {
+export async function verifyAvifConversion(baseUrl, cases = CASES) {
     const results = [];
 
-    for (const testCase of CASES) {
+    for (const testCase of cases) {
         const failures = [];
         try {
             const response = await fetch(`${baseUrl}/${encodeURIComponent(testCase.file)}`);
@@ -79,6 +81,13 @@ export async function verifyAvifConversion(baseUrl) {
 
             if (converted.kind !== 'video') failures.push(`kind was '${converted.kind}', expected 'video'`);
             if (converted.ext !== '.webm') failures.push(`ext was '${converted.ext}', expected '.webm'`);
+
+            // Counted in the written file: the conversion's progress numbers cannot show a lost frame.
+            let frames;
+            if (converted.kind === 'video') {
+                frames = countSimpleBlocks(new Uint8Array(converted.buffer));
+                if (frames !== testCase.expectFrames) failures.push(`frames ${frames}, expected ${testCase.expectFrames}`);
+            }
 
             const probe = await probeVideo(new Blob([converted.buffer], { type: 'video/webm' }));
             if (Math.abs(probe.duration * 1000 - testCase.expectDurationMs) > TOLERANCE_MS) {
@@ -96,6 +105,7 @@ export async function verifyAvifConversion(baseUrl) {
                 webmBytes: converted.buffer.byteLength,
                 sizeRatio: +(converted.buffer.byteLength / source.byteLength).toFixed(2),
                 elapsedMs,
+                ...(frames === undefined ? {} : { frames }),
                 probe,
             });
         } catch (err) {

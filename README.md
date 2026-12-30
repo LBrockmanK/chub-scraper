@@ -61,7 +61,7 @@ To turn the proxy on, set `enableCorsProxy: true` in `config.yaml`, then restart
 
 Run `node --test` from the repository root. It runs every `tests/test-*.js` file, with nothing installed. The form `node --test tests/` fails. The suite was last run on Node 24.19.0.
 
-`tests/browser/verify-avif.js` is a manual check for a browser. It downloads three clips from the address it is given, so the Node run leaves it out.
+`tests/browser/verify-avif.js` is a manual check for a browser. It downloads three clips from the address it is given, so the Node run leaves the check of those clips out. A Node test runs the verifier in a simulated browser on synthetic clips.
 
 ## Files
 
@@ -71,4 +71,4 @@ Run `node --test` from the repository root. It runs every `tests/test-*.js` file
 - `avif.js`: the AVIF conversion. It names browser media tools only inside function bodies, so Node can import it. For a still picture it can make a canvas element, which it never adds to the page. It imports `webm.js`.
 - `webm.js`: a writer of WebM bytes with no browser use. It imports nothing.
 - `package.json`: marks the files as ES modules.
-- `tests/`: the Node tests and the browser check.
+- `tests/`: the Node tests and the browser check. `tests/helpers/` holds code that they share.
