@@ -649,6 +649,45 @@ test('a file is not built when the clock is exactly at the time limit, and is bu
     });
 });
 
+test('a video whose building ends after the time limit is dropped for a still picture', async () => {
+    await withStoppedClock(async (advance) => {
+        const Encoder = globalThis.TextEncoder;
+        // buildWebM makes a TextEncoder for the texts of the file. The clock moves there, during the
+        // building. It is put in place in the report of the progress that directly precedes the build.
+        const convertMovingWhileBuilding = async (ms) => {
+            const seen = installMediaTools();
+            let moved = false;
+            try {
+                const result = await within(avif.convertAvif(new ArrayBuffer(8), (frame, total) => {
+                    if (frame !== total) return;
+                    globalThis.TextEncoder = class extends Encoder {
+                        constructor() {
+                            super();
+                            if (!moved) advance(ms);
+                            moved = true;
+                        }
+                    };
+                }));
+                assert.equal(moved, true, 'the clock moved while the file was built');
+                return { result, seen };
+            } finally {
+                globalThis.TextEncoder = Encoder;
+            }
+        };
+
+        for (const ms of [usualLimits.deadlineMs, PAST_VIDEO_LIMIT]) {
+            const { result, seen } = await convertMovingWhileBuilding(ms);
+
+            assertTimedOut(result, 'while the file was built');
+            assert.deepEqual(seen.encoders.map(({ state }) => state), ['closed']);
+            assert.equal(seen.decodersClosed, 1);
+        }
+
+        const { result } = await convertMovingWhileBuilding(usualLimits.deadlineMs - 1);
+        assert.equal(result.kind, 'video');
+    });
+});
+
 /** Lets everything run that waits for no timer. */
 const withoutTimers = () => new Promise(resolve => setImmediate(resolve));
 

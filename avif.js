@@ -15,7 +15,7 @@ import { buildWebM } from './webm.js';
 export const AVIF_LIMITS = {
     maxFrames: 1200,        // 37s at 32fps — nothing legitimately ships that as an image
     maxPixels: 4096 * 4096,
-    deadlineMs: 60000,      // wall-clock budget of the steps of the video path that wait
+    deadlineMs: 60000,      // wall-clock budget of the video path: no video is kept that is finished later
     stillDeadlineMs: 30000, // the still picture's own budget, so one picture cannot hold the import
 };
 
@@ -346,7 +346,7 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
         if (encoderError) throw encoderError;
 
         onProgress?.(frameCount, frameCount);
-        // Building the file has no wait that could be ended, so this is the last check.
+        // Building the file has no wait that could be ended. It is not started when the limit is reached.
         checkDeadline(deadline, 'before the file was built');
         const webm = buildWebM({
             width,
@@ -356,6 +356,8 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
             chunks,
             codec: selected.codecId,
         });
+        // The building takes time of its own, and a video that is finished too late is dropped too.
+        checkDeadline(deadline, 'while the file was built');
         // Safe only because concatBytes (webm.js) always allocates a new exact-size
         // array: byteOffset is 0 and the view spans the whole buffer. A subarray view
         // here would make arrayBufferToBase64 (index.js) silently append trailing
