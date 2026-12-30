@@ -40,7 +40,50 @@ async function importWithBadFirstAnswer(badAnswer) {
     return world;
 }
 
+test('a picture under /static/ on another host is imported', async () => {
+    const address = 'https://pictures.test/static/portrait.png';
+    const world = simulate({ characters: bobWith(address) });
+    await runImport(world);
+
+    assert.equal(world.copiesOf(png(address)), 1);
+});
+
 // --- The format of a download ---
+
+test('content of unknown type is not uploaded and counts as failed', async () => {
+    for (const [address, type] of [['https://pictures.test/page', 'text/html'], ['https://pictures.test/style.css', 'text/css']]) {
+        const world = simulate({ characters: bobWith(address), web: { [address]: { bytes: textBytes('this is no picture'), type } } });
+        await runImport(world);
+
+        assert.deepEqual(uploadedNames(world), ['card.png']);
+        assert.deepEqual(world.messages, [{ kind: 'info', text: '1 added, 1 failed' }]);
+        assert.ok(world.log.some(({ text }) => text.includes(address)));
+    }
+});
+
+test('an error page at a picture address is not uploaded, and the same picture is saved from another address', async () => {
+    for (const [type, text] of [
+        ['text/html', '<html>this request was blocked</html>'],
+        ['application/json', '{"error":"this request was blocked"}'],
+        ['text/plain', 'Access denied'],
+    ]) {
+        const world = await importWithBadFirstAnswer({ bytes: textBytes(text), type });
+        assert.deepEqual(uploadedNames(world), ['card.png', 'first_message_01.png']);
+    }
+});
+
+test('a picture whose bytes are AVIF is converted when it is declared as text/html at a .png address', async () => {
+    const source = avif('not animated');
+    const world = simulate({ characters: bobWith(PICTURE), web: { [PICTURE]: { bytes: source, type: 'text/html' } } });
+    installMediaTools({ isAnimated: () => false });
+    const page = await runImport(world);
+
+    assert.equal(world.copiesOf(source), 0);
+    assert.deepEqual(world.files.get(`first_message_01_${await markerOf(source)}.png`), STILL_BYTES);
+    await page.click();
+    assert.equal(world.uploads.length, 2);
+    assert.equal(world.messages.at(-1).text, '2 skipped');
+});
 
 test('a picture that is declared as text/html and is a PNG is still saved', async () => {
     const address = 'https://pictures.test/portrait';
@@ -101,6 +144,15 @@ test('a download that breaks off is not uploaded, and the same picture is saved 
     assert.equal(world.uploads.length, 2);
 });
 
+test('a picture answer with the status 206 is not uploaded, and the same picture is saved from another address', async () => {
+    for (const bytes of [png('whole').slice(0, 12), png('whole')]) {
+        const world = await importWithBadFirstAnswer({ status: 206, bytes, type: 'image/png' });
+
+        assert.deepEqual(uploadedNames(world), ['card.png', 'first_message_01.png']);
+        assert.ok(world.log.some(({ text }) => text.includes(PICTURE)));
+    }
+});
+
 test('an empty download is not saved, and the same picture is saved from another address', async () => {
     const world = await importWithBadFirstAnswer({ type: 'image/png' });
 
@@ -143,6 +195,22 @@ test('a picture whose still frame fails counts as failed and the import goes on'
     assert.deepEqual(world.messagesOf('info'), ['2 added, 1 failed']);
     assert.equal(world.copiesOf(png(PICTURE)), 1);
 });
+
+async function logNamesPictureAndReason(mediaTools, reason) {
+    const world = simulate({ characters: bobWith(CLIP), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } });
+    installMediaTools(mediaTools);
+    await runImport(world);
+
+    assert.equal(world.names('first_message').length, 1);
+    const lines = world.log.filter(({ kind, text }) => kind === 'warn' && text.includes(CLIP) && text.includes(reason));
+    assert.equal(lines.length, 1);
+}
+
+test('the log names the picture and the reason when the browser lacks the video tools',
+    () => logNamesPictureAndReason({ videoTools: false }, 'no-webcodecs'));
+
+test('the log names the picture and the reason when the browser cannot decode AVIF',
+    () => logNamesPictureAndReason({ decodesAvif: false }, 'avif-decode-unsupported'));
 
 // --- A whole card ---
 

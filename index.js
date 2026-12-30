@@ -6,7 +6,7 @@ import {
     GALLERY_LIMITS,
     galleryFolderOnDisk,
     galleryFileAddress,
-    guessExtension,
+    contentExtension,
     generateFilename,
     resolveCollision,
     needsConversion,
@@ -248,6 +248,7 @@ async function getExistingGalleryHashes(galleryFolder, record) {
 
 async function downloadImage(url) {
     const resp = await corsFetch(url);
+    if (resp.status === PARTIAL_CONTENT) throw new Error(`Only a part of the picture was sent: ${url}`);
     const contentType = resp.headers.get('content-type') || '';
     const buffer = await resp.arrayBuffer();
     return { buffer, contentType };
@@ -349,7 +350,10 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
         try {
             const { buffer, contentType } = await downloadImage(entry.url);
             const contentHash = await hashContent(buffer);
-            const sourceExt = guessExtension(entry.url, contentType, buffer);
+            const sourceExt = contentExtension(entry.url, contentType, buffer);
+            if (sourceExt === '.bin') {
+                throw new Error(`The answer is no known picture (declared as ${contentType || 'nothing'}): ${entry.url}`);
+            }
             const marker = contentHash.substring(0, 8);
             const convert = needsConversion(sourceExt);
 
@@ -379,7 +383,10 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
                 // marker so it never satisfies dedup, letting a later run in a capable
                 // browser convert the clip properly.
                 isPoster = conversion.retryable === true;
-                if (isPoster) result.posterReasons.add(conversion.reason);
+                if (isPoster) {
+                    result.posterReasons.add(conversion.reason);
+                    console.warn(`[Chub Gallery] Only a still picture for now (${conversion.reason}), a later import can improve it: ${entry.url}`);
+                }
             }
 
             // SillyTavern's upload writes over a file of the same name, so the
