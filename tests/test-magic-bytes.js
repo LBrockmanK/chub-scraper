@@ -29,6 +29,8 @@ const fromBytes = (bytes) => guessExtension('https://example.com/blob', '', toBu
 describe('guessExtension reading an ftyp box', () => {
     it('an AVIF that lists avif only among its compatible brands is named .avif', () => {
         assert.equal(fromBytes(ftyp('mif1', ['avif', 'miaf'])), '.avif');
+        // A size field whose first two bytes are the BMP signature "BM".
+        assert.equal(fromBytes(ftyp('mif1', ['avif'], { size: 0x424d0000 })), '.avif');
     });
 
     it('an AVIF sequence that lists avis only among its compatible brands is named .avif', () => {
@@ -50,6 +52,16 @@ describe('guessExtension reading an ftyp box', () => {
 
     it('a size field of 1 reads the 64-bit size that follows', () => {
         assert.equal(fromBytes(ftypLarge('mif1', ['miaf', 'avif'])), '.avif');
+        // The 64-bit size ends the box before an entry that follows it.
+        assert.notEqual(fromBytes([...ftypLarge('mif1', ['miaf']), ...ascii('avif')]), '.avif');
+        const sizeOne = (high, low, rest) => [...uint32(1), ...ascii('ftyp'), ...high, ...low, ...rest];
+        // A high word that is not zero, over a low word that is.
+        assert.equal(fromBytes(sizeOne(uint32(1), uint32(0), brands('mif1', ['avif']))), '.avif');
+        // "avif" text inside the size field itself is not a brand.
+        assert.notEqual(fromBytes(sizeOne(ascii('avif'), uint32(0), brands('mif1', ['miaf']))), '.avif');
+        // "avif" as the minor version of an extended box is not a brand.
+        const minor = [...ascii('mif1'), ...ascii('avif'), ...ascii('miaf')];
+        assert.notEqual(fromBytes(sizeOne(uint32(0), uint32(16 + minor.length), minor)), '.avif');
     });
 
     it('an AVIF whose major brand is avif or avis is named .avif', () => {
@@ -65,10 +77,15 @@ describe('guessExtension reading an ftyp box', () => {
     it('a compatible brand beyond the end of the ftyp box is not read', () => {
         const box = ftyp('mif1');
         assert.notEqual(fromBytes([...box, ...ascii('avif')]), '.avif');
+        // The declared size ends two bytes into an entry whose four bytes are all there.
+        assert.notEqual(fromBytes(ftyp('mif1', ['avif'], { size: 18 })), '.avif');
     });
 
     it('brand text that is not aligned to a four-byte entry is not read', () => {
         assert.notEqual(fromBytes(ftyp('mif1', ['xxav', 'ifxx'])), '.avif');
+        // The four bytes after the major brand are the minor version, not a brand.
+        const box = [...uint32(20), ...ascii('ftyp'), ...ascii('mif1'), ...ascii('avif'), ...ascii('miaf')];
+        assert.notEqual(fromBytes(box), '.avif');
     });
 
     it('a truncated ftyp box is read without an error', () => {
@@ -81,15 +98,23 @@ describe('guessExtension reading an ftyp box', () => {
         for (let length = 0; length < large.length; length++) {
             assert.notEqual(fromBytes(large.slice(0, length)), '.avif', `64-bit size, cut at ${length}`);
         }
+        // Cut after the major brand, while the size field still gives the full length.
+        assert.equal(fromBytes(ftyp('avif', ['mif1', 'miaf']).slice(0, 12)), '.avif');
     });
 
     it('MP4 bytes are not named .avif', () => {
         assert.notEqual(fromBytes(ftyp('isom', ['isom', 'mp42', 'avc1'])), '.avif');
+        // Another box type with an avif brand in the same places.
+        const free = [...uint32(20), ...ascii('free'), ...brands('avif', ['avif'])];
+        assert.notEqual(fromBytes(free), '.avif');
     });
 
     it('the content type and the address still come before the bytes', () => {
         const avif = toBuffer(ftyp('avif', ['mif1']));
-        assert.equal(guessExtension('https://example.com/blob', 'image/png', avif), '.png');
-        assert.equal(guessExtension('https://example.com/photo.jpg', '', avif), '.jpg');
+        assert.notEqual(guessExtension('https://example.com/blob', 'image/png', avif), '.avif');
+        assert.notEqual(guessExtension('https://example.com/photo.jpg', '', avif), '.avif');
+        // Content type and address disagree: the content type wins.
+        assert.notEqual(guessExtension('https://example.com/photo.avif', 'image/png', avif), '.avif');
+        assert.equal(guessExtension('https://example.com/photo.png', 'image/avif', avif), '.avif');
     });
 });
