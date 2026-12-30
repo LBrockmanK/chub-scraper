@@ -5,6 +5,7 @@
 
 import { test, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
+import * as lib from '../lib.js';
 import {
     simulate, runImport, assertNothingWrittenOver, jsonAnswer, png, cardAddress,
     galleryEntries, galleryOf, galleryPicture,
@@ -19,6 +20,45 @@ const pagesAsked = world => world.galleryRequests().map(({ address }) => Number(
 afterEach(assertNothingWrittenOver);
 
 // --- The gallery folder ---
+
+test('a failed listing of the gallery folder stops the import before any upload', async () => {
+    const refuse = () => { throw new TypeError('Failed to fetch'); };
+    for (const onList of [() => jsonAnswer(500, { error: 'Unable to retrieve files' }), refuse]) {
+        const world = simulate({ files: { 'card.png': png('mine') } });
+        world.onList = onList;
+        await runImport(world);
+
+        assert.deepEqual(world.uploads, []);
+        assert.deepEqual(world.files.get('card.png'), png('mine'));
+        assert.equal(world.messages.length, 1);
+        assert.match(world.messagesOf('error')[0], /could not be listed.* 0 pictures/);
+    }
+});
+
+test('a listing answer with the status 206 is a failed listing, at the start and before a save', async () => {
+    for (const wholeListings of [0, 1]) {
+        const world = simulate({ files: { 'card.png': png('mine') } });
+        let listings = 0;
+        world.onList = () => (++listings > wholeListings ? jsonAnswer(206, []) : null);
+        await runImport(world);
+
+        assert.equal(listings, wholeListings + 1);
+        assert.deepEqual(world.uploads, []);
+        assert.deepEqual(world.files.get('card.png'), png('mine'));
+        assert.equal(world.messagesOf('error').length, 1);
+    }
+});
+
+test('a listing that fails during the import stops it and the message counts the pictures already saved', async () => {
+    const world = simulate({ gallery: { every: galleryOf(4) } });
+    world.onList = () => (world.writes.length === 2 ? jsonAnswer(500, {}) : null);
+    await runImport(world);
+
+    assert.deepEqual(world.names(), ['card.png', 'gallery_01.png']);
+    assert.equal(world.uploads.length, 2);
+    assert.equal(world.messages.length, 1);
+    assert.match(world.messagesOf('error')[0], /could not be listed.* 2 pictures/);
+});
 
 test('a listing answer that is not a list stops the import before any upload', async () => {
     const world = simulate({ files: { 'card.png': png('mine') } });
@@ -37,7 +77,95 @@ test('an empty gallery folder is not a failure', async () => {
     assert.deepEqual(world.messages, [{ kind: 'info', text: '1 added' }]);
 });
 
+test('an existing file that cannot be read is reported and never written over', async () => {
+    for (const status of [500, 206]) {
+        const world = simulate({ files: { 'card.png': png('mine'), 'old.png': png('mine too') } });
+        world.onRead = () => new Response(png('mine').slice(0, 4), { status });
+        await runImport(world);
+
+        assert.equal(world.messagesOf('warning').length, 1);
+        assert.match(world.messagesOf('warning')[0], /\b2 files?\b.*could not be read/);
+        for (const name of ['card.png', 'old.png']) assert.ok(world.log.some(({ text }) => text.includes(name)), name);
+        assert.deepEqual(world.files.get('card.png'), png('mine'));
+        assert.equal(world.copiesOf(png(cardAddress())), 1);
+    }
+});
+
 // --- Chub's gallery list ---
+
+test('a Chub gallery answer without a list gives a warning and the card pictures are still imported', async () => {
+    const answers = [
+        () => jsonAnswer(200, { error: 'nope' }),
+        () => jsonAnswer(206, { nodes: galleryEntries(0, 3) }),
+    ];
+    for (const answer of answers) {
+        const world = simulate({ gallery: { every: answer } });
+        await runImport(world);
+
+        assert.deepEqual(hostsAsked(world), [FIRST_HOST, SECOND_HOST]);
+        assert.equal(world.messagesOf('warning').length, 1);
+        assert.match(world.messagesOf('warning')[0], /gallery list may be incomplete/);
+        assert.deepEqual(world.names(), ['card.png']);
+    }
+});
+
+test('a gallery entry without a picture address does not end the reading and is reported', async () => {
+    const whole = galleryOf(130);
+    const world = simulate({ gallery: { every: page => (page === 1 ? whole(1).with(3, {}) : whole(page)) } });
+    await runImport(world);
+
+    assert.equal(world.names('gallery').length, 129);
+    assert.equal(world.messagesOf('warning').length, 1);
+    assert.match(world.messagesOf('warning')[0], /\b1 entry\b.*no picture address/);
+});
+
+test('a failure on a later page keeps the pages already read and is reported', async () => {
+    const world = simulate({ gallery: { every: page => (page === 3 ? jsonAnswer(500, {}) : galleryOf(130)(page)) } });
+    await runImport(world);
+
+    assert.equal(world.names('gallery').length, 48);
+    assert.deepEqual(pagesAsked(world), [1, 2, 3, 1, 2, 3]);
+    assert.equal(world.messagesOf('warning').length, 1);
+    assert.match(world.messagesOf('warning')[0], /500/);
+});
+
+test('a full page without a new address ends the reading of that host and is reported', async () => {
+    for (const laterPage of [galleryEntries(0, 24), Array.from({ length: 24 }, () => ({}))]) {
+        const world = simulate({ gallery: { every: page => (page === 1 ? galleryEntries(0, 24) : laterPage) } });
+        await runImport(world);
+
+        assert.equal(world.names('gallery').length, 24);
+        assert.deepEqual(pagesAsked(world), [1, 2, 1, 2]);
+        assert.match(world.messagesOf('warning')[0], /gallery list may be incomplete.*no new address/);
+    }
+});
+
+test('addresses that only the first host gave are kept when the second host gives a shorter list', async () => {
+    const world = simulate({
+        gallery: { [FIRST_HOST]: page => (page < 3 ? galleryOf(130)(page) : jsonAnswer(500, {})), [SECOND_HOST]: galleryOf(10) },
+    });
+    await runImport(world);
+
+    assert.equal(world.names('gallery').length, 48);
+    assert.equal(world.messagesOf('warning').length, 1);
+    assert.match(world.messagesOf('warning')[0], /gallery list may be incomplete/);
+});
+
+test('the reading of the gallery list stops at the page limit and keeps what was read', async () => {
+    assert.equal(lib.GALLERY_LIMITS.maxPages, 100);
+    lib.GALLERY_LIMITS.maxPages = 3;
+    try {
+        const world = simulate({ gallery: { every: galleryOf(10000) } });
+        await runImport(world);
+
+        assert.deepEqual(pagesAsked(world), [1, 2, 3, 1, 2, 3]);
+        assert.equal(world.names('gallery').length, 72);
+        assert.equal(world.messagesOf('warning').length, 1);
+        assert.match(world.messagesOf('warning')[0], /gallery list may be incomplete.*3 pages/);
+    } finally {
+        lib.GALLERY_LIMITS.maxPages = 100;
+    }
+});
 
 test('a Chub gallery answer that is not JSON gives a warning', async () => {
     const world = simulate({ gallery: { every: () => new Response('<html>blocked</html>') } });
