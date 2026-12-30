@@ -176,8 +176,10 @@ test('imports into two folders run at the same time', async () => {
 
 test('an import that finds the lock held sends no request, and can start once the lock is free', async () => {
     const locks = simulatedLockTool();
-    // Two characters whose folder names are one folder on disk.
-    const world = simulate({ locks, characters: [{ name: 'Bob', card: chubCard() }, { name: 'BOB?', card: chubCard() }] });
+    // Two characters with different names whose configured gallery folders are written differently
+    // and are one folder on disk.
+    const characters = [{ name: 'Bob', folder: 'Shared', card: chubCard() }, { name: 'Alice', folder: 'SHARED?', card: chubCard() }];
+    const world = simulate({ locks, characters });
     // A first import shows the name of the folder's lock.
     let lockName;
     world.onList = () => { [lockName] = locks.held; };
