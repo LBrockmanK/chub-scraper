@@ -243,7 +243,7 @@ export function contentExtension(url, contentType, buffer) {
     return guessExtension(url, contentType, buffer);
 }
 
-const SINGULAR_SOURCES =new Set(['avatar', 'card', 'background']);
+const SINGULAR_SOURCES = new Set(['avatar', 'card', 'background']);
 
 export function generateFilename(source, sourceCounters, ext) {
     if (SINGULAR_SOURCES.has(source)) {
