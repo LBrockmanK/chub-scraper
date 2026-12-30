@@ -377,21 +377,22 @@ export const ST_MEDIA_EXTENSIONS = new Set([
 ]);
 
 /**
- * Video extensions worth skipping when hashing an existing gallery folder.
+ * Video extensions. A file of the gallery folder that has one of them in its name
+ * is not read and hashed.
  *
- * This extension never downloads video — the URL regex and MIME map cover still
- * formats only — so a video file's content hash can never match anything fetched
- * from Chub. Hashing one is a wasted download plus digest, potentially of a very
- * large file.
+ * The extension gives no download a video file name, whatever bytes the address
+ * serves. The only files with a video name that the extension writes are its own
+ * conversions, and a later run finds those by the marker in their name, never by
+ * their content. No file with a video name in the folder is hashed, so a download
+ * that has the same bytes as such a file, whatever that file's origin, is not
+ * recognised as a duplicate by its hash. The extension accepts that case, so that
+ * an import does not fetch and hash every video in the folder.
  *
  * Scoped to what `/api/images/list` can actually return, NOT to ST_MEDIA_EXTENSIONS.
  * Those are different vocabularies: the upload endpoint gates on MEDIA_EXTENSIONS,
  * while the listing gates on mime category, and mime-db knows more video extensions
- * than ST's upload allowlist does. Conflating the two gates is what made converted
- * clips invisible to dedup once already — hence the extra entries below, which are
- * absent from MEDIA_EXTENSIONS but do resolve to video/* in a listing.
- *
- * A miss here costs wasted work, never a wrong dedup decision, so erring long is safe.
+ * than ST's upload allowlist does. The extra entries below are absent from
+ * MEDIA_EXTENSIONS but do resolve to video/* in a listing.
  */
 export const VIDEO_EXTENSIONS = new Set([
     // present in ST's MEDIA_EXTENSIONS

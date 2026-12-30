@@ -226,10 +226,7 @@ async function getExistingGalleryHashes(galleryFolder, record) {
         fileHashes.set(file, null);
         // What a failed upload left is no finished picture, so its hash says nothing.
         if (failedUploadKeys.has(file.toLowerCase())) continue;
-        // Content-hash dedup only ever compares against files downloaded from Chub, and this
-        // extension never downloads video (URL regex and MIME map only cover still formats), so
-        // a video file's hash can never match anything. Skip the fetch-and-hash for it entirely —
-        // its filename (added above) is all the marker-based dedup path needs.
+        // A file with a video name is not read or hashed: VIDEO_EXTENSIONS in lib.js says why.
         const dot = file.lastIndexOf('.');
         const ext = dot === -1 ? '' : file.slice(dot).toLowerCase();
         if (VIDEO_EXTENSIONS.has(ext)) continue;
