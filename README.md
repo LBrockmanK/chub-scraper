@@ -34,13 +34,12 @@ A later run skips a picture that needs no conversion when its bytes equal those 
 
 The check has gaps:
 
-- When SillyTavern answers the request for the folder's list with an error, the run treats the folder as empty.
 - The bytes of a file that cannot be read, or that has a video name, are not compared. A picture with the same bytes can then be imported again. The check by name for a converted AVIF still works for such a file.
 - A `_poster` still does not count as the converted file. The next run tries the conversion again. It writes no second `_poster` still when the result is again such a still.
 
 When the import runs to its end, a message counts the pictures added, skipped and failed. If pictures were added, the gallery window then closes. Open it again to see them.
 
-An import that stops early with an error shows the error in place of the counts and leaves the window open. The proxy message below is one such error. Pictures added before the error stay in the folder.
+An import that stops early with an error shows the error in place of the counts and leaves the window open. The proxy message below is one such error. A list of the folder's files that SillyTavern does not give is another. Pictures added before the error stay in the folder.
 
 ## AVIF pictures
 
@@ -67,9 +66,9 @@ Run `node --test` from the repository root. It runs every `tests/test-*.js` file
 ## Files
 
 - `manifest.json`: SillyTavern's description of the extension. It names `index.js` as the entry.
-- `index.js`: the only module that sends requests (to Chub, to the picture hosts and to SillyTavern) and the only one that touches the page. It holds the two addresses of the gallery list and the import sequence. It imports `lib.js` and `avif.js`.
+- `index.js`: the only module that sends requests (to Chub, to the picture hosts and to SillyTavern) and the only one that changes the page. It holds the two addresses of the gallery list and the import sequence. It imports `lib.js` and `avif.js`.
 - `lib.js`: functions with no browser or network use. It builds the address of the card picture, reads Chub's gallery answer, finds and filters picture addresses, and decides the file type, the file names and the duplicate markers. It imports nothing.
-- `avif.js`: the AVIF conversion. It names browser media tools only inside function bodies, so Node can import it. It imports `webm.js`.
+- `avif.js`: the AVIF conversion. It names browser media tools only inside function bodies, so Node can import it. For a still picture it can make a canvas element, which it never adds to the page. It imports `webm.js`.
 - `webm.js`: a writer of WebM bytes with no browser use. It imports nothing.
 - `package.json`: marks the files as ES modules.
 - `tests/`: the Node tests and the browser check.
