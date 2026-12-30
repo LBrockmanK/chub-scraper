@@ -36,8 +36,15 @@ afterEach(() => {
     globalThis.fetch = realFetch;
 });
 
-/** A video element that loads and seeks at once, and reports the clip's duration and size. */
-function videoElement() {
+/**
+ * A video element that loads and seeks at once, and reports the clip's duration and size.
+ *
+ * Two faults of a jump can be asked for. With `stallsSeek`, the jump never completes: the player
+ * reports the requested time, as a real one does, and `seeked` does not arrive; `stallsSeek` is
+ * called once the jump was asked for. With `clampsSeek`, the player cannot seek in the clip: it
+ * stays at the start and `seeked` arrives.
+ */
+function videoElement({ stallsSeek, clampsSeek } = {}) {
     let time = 0;
     const video = {
         duration: DURATION_MS / 1000,
@@ -46,8 +53,8 @@ function videoElement() {
         set src(_address) { queueMicrotask(() => video.onloadedmetadata()); },
         get currentTime() { return time; },
         set currentTime(value) {
-            time = value;
-            queueMicrotask(() => video.onseeked());
+            time = clampsSeek ? 0 : value;
+            queueMicrotask(stallsSeek ?? (() => video.onseeked()));
         },
     };
     return video;
@@ -64,16 +71,16 @@ const canvasElement = () => ({
 /**
  * Installs the browser that the verifier needs.
  *
- * @param {object} [options] Those of installRecordingTools, and `missing`, a file name that the
- *        server answers with the status 404.
+ * @param {object} [options] Those of installRecordingTools, those of videoElement, and `missing`,
+ *        a file name that the server answers with the status 404.
  * @returns The addresses that were asked for.
  */
-function installBrowser({ missing, ...tools } = {}) {
+function installBrowser({ missing, stallsSeek, clampsSeek, ...tools } = {}) {
     installRecordingTools({
         frames: FRAMES, width: SIZE, height: SIZE, durationUs: FRAME_DURATION_US, isAnimated, ...tools,
     });
     globalThis.document = {
-        createElement: tag => (tag === 'video' ? videoElement() : canvasElement()),
+        createElement: tag => (tag === 'video' ? videoElement({ stallsSeek, clampsSeek }) : canvasElement()),
     };
     const asked = [];
     globalThis.fetch = async (address) => {
@@ -124,6 +131,27 @@ test('a clip that lost a frame in the encoder fails on the frame count', async (
     assert.deepEqual(findAll(segment.data, '1f43b675').map(c => findAll(c.data, 'a3').length), [64, 64, 1]);
 
     assertFailsOnFrameCount(await verifyAvifConversion(BASE, [testCase('clip.avif')]), FRAMES - 1);
+});
+
+function assertFailsOnSeek(report) {
+    assert.equal(report.pass, false);
+    const [{ failures }] = report.results;
+    assert.equal(failures.length, 1, failures.join('; '));
+    assert.equal(failures[0].startsWith('seek'), true, failures[0]);
+}
+
+test('a player that never finishes the jump fails on the seek', async (t) => {
+    // The clock moves only here, so the verifier's three seconds pass without a wait.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    installBrowser({ stallsSeek: () => t.mock.timers.tick(3000) });
+
+    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]));
+});
+
+test('a player that jumps to another place fails on the seek', async () => {
+    installBrowser({ clampsSeek: true });
+
+    assertFailsOnSeek(await verifyAvifConversion(BASE, [testCase('clip.avif')]));
 });
 
 test('the verifier asks only the address it was given', async () => {

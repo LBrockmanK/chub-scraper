@@ -41,12 +41,16 @@ async function probeVideo(blob) {
             };
         });
 
-        // Seek to the middle and confirm the frame carries real image content,
-        // which catches a container that parses but decodes to nothing.
+        // Seek to the middle and confirm that the player gets there and that the frame carries real
+        // image content, which catches a container that parses but decodes to nothing. The event is
+        // needed: currentTime returns the requested time even while the jump is not complete.
         video.currentTime = metadata.duration / 2;
-        await new Promise(resolve => {
-            video.onseeked = resolve;
-            setTimeout(resolve, 3000);
+        const seeked = await new Promise(resolve => {
+            const timer = setTimeout(() => resolve(false), 3000);
+            video.onseeked = () => {
+                clearTimeout(timer);
+                resolve(true);
+            };
         });
 
         const canvas = document.createElement('canvas');
@@ -59,7 +63,7 @@ async function probeVideo(blob) {
         for (let i = 0; i < pixels.length; i += 4) {
             if (pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8) nonBlank++;
         }
-        return { ...metadata, seekedTo: video.currentTime, nonBlank, sampled: 64 * 64 };
+        return { ...metadata, seeked, seekedTo: video.currentTime, nonBlank, sampled: 64 * 64 };
     } finally {
         URL.revokeObjectURL(url);
     }
@@ -95,6 +99,11 @@ export async function verifyAvifConversion(baseUrl, cases = CASES) {
             }
             if (probe.width !== testCase.expectWidth) failures.push(`width ${probe.width}, expected ${testCase.expectWidth}`);
             if (probe.height !== testCase.expectHeight) failures.push(`height ${probe.height}, expected ${testCase.expectHeight}`);
+            if (!probe.seeked) {
+                failures.push('seek did not finish within 3s');
+            } else if (Math.abs(probe.seekedTo - probe.duration / 2) * 1000 > TOLERANCE_MS) {
+                failures.push(`seek ended at ${probe.seekedTo}s, expected ~${probe.duration / 2}s`);
+            }
             if (probe.nonBlank < probe.sampled * 0.5) failures.push(`mid-seek frame mostly blank (${probe.nonBlank}/${probe.sampled})`);
 
             results.push({
