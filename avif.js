@@ -16,6 +16,7 @@ export const AVIF_LIMITS = {
     maxFrames: 1200,        // 37s at 32fps — nothing legitimately ships that as an image
     maxPixels: 4096 * 4096,
     deadlineMs: 60000,      // per-image wall-clock budget
+    stillDeadlineMs: 30000, // the still picture's own budget, so one picture cannot hold the import
 };
 
 const BITS_PER_PIXEL_PER_FRAME = 0.1;
@@ -61,19 +62,71 @@ export function hasWebCodecs() {
 }
 
 /**
- * First frame of an AVIF as a PNG.
+ * Waits for `pending`, but not past `deadline`, a moment on Date.now()'s clock.
  *
- * Uses createImageBitmap rather than ImageDecoder so it works in any browser
- * that can render AVIF at all — which is the point of it being the fallback.
+ * The browser's media tools take no abort signal, so the step itself runs on. A
+ * result that arrives after the limit goes to `discard`, to be closed there.
  */
-export async function extractStillFrame(buffer) {
-    const bitmap = await createImageBitmap(new Blob([buffer], { type: 'image/avif' }));
+async function withDeadline(deadline, pending, step, discard) {
+    let timer;
+    let expired = false;
+    const limit = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+            expired = true;
+            reject(new Error(`AVIF time limit reached ${step}`));
+        }, Math.max(0, deadline - Date.now()));
+    });
+    pending.then(value => { if (expired) discard?.(value); }, () => {});
     try {
+        return await Promise.race([pending, limit]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * The bitmap as the bytes of a PNG. Draws on an OffscreenCanvas where the browser
+ * has a whole one, and otherwise on a canvas element that stays off the page.
+ */
+async function encodePng(bitmap) {
+    if (typeof OffscreenCanvas !== 'undefined') {
         const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
         const ctx = canvas.getContext('2d');
-        ctx.drawImage(bitmap, 0, 0);
-        const blob = await canvas.convertToBlob({ type: 'image/png' });
-        return { buffer: await blob.arrayBuffer(), ext: '.png', kind: 'still' };
+        if (ctx && typeof canvas.convertToBlob === 'function') {
+            ctx.drawImage(bitmap, 0, 0);
+            const blob = await canvas.convertToBlob({ type: 'image/png' });
+            return blob.arrayBuffer();
+        }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    return blob.arrayBuffer();
+}
+
+/**
+ * First frame of an AVIF as a PNG.
+ *
+ * Uses createImageBitmap rather than ImageDecoder, as the fallback must work
+ * where WebCodecs does not. It needs a browser whose createImageBitmap decodes
+ * AVIF, and one of two canvases: an OffscreenCanvas that gives a 2D context and
+ * has convertToBlob, or a canvas element with toBlob.
+ *
+ * Fails after AVIF_LIMITS.stillDeadlineMs.
+ */
+export async function extractStillFrame(buffer) {
+    const deadline = Date.now() + AVIF_LIMITS.stillDeadlineMs;
+    const bitmap = await withDeadline(
+        deadline,
+        createImageBitmap(new Blob([buffer], { type: 'image/avif' })),
+        'while decoding the still picture',
+        late => late.close(),
+    );
+    try {
+        const png = await withDeadline(deadline, encodePng(bitmap), 'while drawing the still picture');
+        return { buffer: png, ext: '.png', kind: 'still' };
     } finally {
         bitmap.close();
     }
@@ -254,7 +307,8 @@ async function encodeAnimation(decoder, track, onProgress) {
  * a transient decode/encode failure. The caller must not let a retryable still
  * satisfy cross-run dedup, or one bad run permanently blocks the real conversion.
  *
- * Only a failure of the still path itself throws; the caller counts that as failed.
+ * Only a failure of the still path itself throws, its time limit included; the
+ * caller counts that as failed.
  *
  * @param {ArrayBuffer} buffer Original AVIF bytes.
  * @param {(frame: number, total: number) => void} [onProgress]
