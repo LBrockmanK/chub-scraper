@@ -194,17 +194,46 @@ const IMAGE_EXTENSIONS = new Set(Object.values(MIME_TO_EXT));
 
 const EXT_ALIASES = { '.jpeg': '.jpg' };
 
+/**
+ * True when the bytes start with an ISO-BMFF `ftyp` box that lists an AVIF brand,
+ * as its major brand or among its compatible brands. Nothing outside the box is read.
+ */
+function isAvifFtyp(bytes) {
+    const text = (at) => String.fromCharCode(...bytes.subarray(at, at + 4));
+    if (bytes.length < 12 || text(4) !== 'ftyp') return false;
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let size = view.getUint32(0);
+    let header = 8;
+    if (size === 1) {
+        // The size stands in the next eight bytes as a 64-bit number.
+        if (bytes.length < 16) return false;
+        size = Number(view.getBigUint64(8));
+        header = 16;
+    } else if (size === 0) {
+        size = bytes.length; // the box runs to the end of the file
+    }
+    const end = Math.min(size, bytes.length);
+
+    // Major brand, then four bytes of minor version (not a brand), then compatible brands.
+    for (let at = header; at + 4 <= end; at += at === header ? 8 : 4) {
+        const brand = text(at);
+        if (brand === 'avif' || brand === 'avis') return true;
+    }
+    return false;
+}
+
 function extFromMagicBytes(buffer) {
     if (!buffer || buffer.byteLength < 12) return null;
     const bytes = new Uint8Array(buffer);
+    // First, because the box's size field can start with another format's signature.
+    if (isAvifFtyp(bytes)) return '.avif';
     if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return '.png';
     if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return '.jpg';
     if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return '.gif';
     if (bytes[0] === 0x42 && bytes[1] === 0x4D) return '.bmp';
     if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
         bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return '.webp';
-    const str4to12 = String.fromCharCode(...bytes.slice(4, 12));
-    if (str4to12.includes('ftyp') && (str4to12.includes('avif') || str4to12.includes('avis'))) return '.avif';
     return null;
 }
 
@@ -348,21 +377,22 @@ export const ST_MEDIA_EXTENSIONS = new Set([
 ]);
 
 /**
- * Video extensions worth skipping when hashing an existing gallery folder.
+ * Video extensions. A file of the gallery folder that has one of them in its name
+ * is not read and hashed.
  *
- * This extension never downloads video — the URL regex and MIME map cover still
- * formats only — so a video file's content hash can never match anything fetched
- * from Chub. Hashing one is a wasted download plus digest, potentially of a very
- * large file.
+ * The extension gives no download a video file name, whatever bytes the address
+ * serves. The only files with a video name that the extension writes are its own
+ * conversions, and a later run finds those by the marker in their name, never by
+ * their content. No file with a video name in the folder is hashed, so a download
+ * that has the same bytes as such a file, whatever that file's origin, is not
+ * recognised as a duplicate by its hash. The extension accepts that case, so that
+ * an import does not fetch and hash every video in the folder.
  *
  * Scoped to what `/api/images/list` can actually return, NOT to ST_MEDIA_EXTENSIONS.
  * Those are different vocabularies: the upload endpoint gates on MEDIA_EXTENSIONS,
  * while the listing gates on mime category, and mime-db knows more video extensions
- * than ST's upload allowlist does. Conflating the two gates is what made converted
- * clips invisible to dedup once already — hence the extra entries below, which are
- * absent from MEDIA_EXTENSIONS but do resolve to video/* in a listing.
- *
- * A miss here costs wasted work, never a wrong dedup decision, so erring long is safe.
+ * than ST's upload allowlist does. The extra entries below are absent from
+ * MEDIA_EXTENSIONS but do resolve to video/* in a listing.
  */
 export const VIDEO_EXTENSIONS = new Set([
     // present in ST's MEDIA_EXTENSIONS
