@@ -155,18 +155,20 @@ test('an empty download is not saved, and the same picture is saved from another
     const world = await importWithBadFirstAnswer({ type: 'image/png' });
 
     assert.equal(world.copiesOf(new Uint8Array()), 0);
+});
 
-    // An empty file that is already in the folder is no copy of the picture.
-    const withEmptyFile = simulate({
+test('an empty download counts as failed and is not uploaded when an empty file is already in the folder', async () => {
+    const world = simulate({
         characters: bobWith(PICTURE, SECOND_ADDRESS),
         files: { 'empty.png': new Uint8Array() },
         web: { [PICTURE]: { type: 'image/png' }, [SECOND_ADDRESS]: { bytes: png('whole'), type: 'image/png' } },
     });
-    await runImport(withEmptyFile);
+    await runImport(world);
 
-    assert.deepEqual(withEmptyFile.messagesOf('info'), ['2 added, 1 failed']);
-    assert.equal(withEmptyFile.copiesOf(new Uint8Array()), 1);
-    assert.equal(withEmptyFile.copiesOf(png('whole')), 1);
+    assert.deepEqual(world.messagesOf('info'), ['2 added, 1 failed']);
+    assert.deepEqual(uploadedNames(world), ['card.png', 'first_message_01.png']);
+    assert.equal(world.copiesOf(new Uint8Array()), 1);
+    assert.equal(world.copiesOf(png('whole')), 1);
 });
 
 // --- The conversion ---
@@ -234,6 +236,7 @@ test('the log names a clip that is skipped because its poster is already in the 
     await page.click();
     assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)', '2 skipped']);
     assert.equal(stillPictureLines(world).length, 2);
+    assert.match(stillPictureLines(world)[1].text, /no-webcodecs/);
     assert.equal(world.messagesOf('warning').length, 1);
 });
 

@@ -70,11 +70,13 @@ test('a listing answer that is not a list stops the import before any upload', a
 });
 
 test('a listing with an entry that is no name is a failed listing, at the start, before a save and at the end', async () => {
-    for (const entry of ['', null, 7, { name: 'card.png' }]) {
+    const noNames = ['', null, 7, { name: 'card.png' }];
+    // The entry stands alone, and then behind a good name.
+    for (const answer of noNames.flatMap(entry => [[entry], ['other.png', entry]])) {
         for (const wholeListings of [0, 1, 2]) {
             const world = simulate({ files: { 'card.png': png('mine') } });
             let listings = 0;
-            world.onList = () => (++listings > wholeListings ? jsonAnswer(200, [entry]) : null);
+            world.onList = () => (++listings > wholeListings ? jsonAnswer(200, answer) : null);
             // The import lists the folder a last time only when an upload failed.
             world.failUpload = () => ({ status: 500 });
             await runImport(world);
@@ -231,7 +233,7 @@ test('a refused Chub gallery request gives a warning', async () => {
     assert.deepEqual(hostsAsked(unanswered), [FIRST_HOST, FIRST_HOST, SECOND_HOST, SECOND_HOST]);
     assert.deepEqual(unanswered.galleryRequests().map(({ via }) => via), ['direct', 'proxy', 'direct', 'proxy']);
     assert.equal(unanswered.messagesOf('warning').length, 1);
-    assert.match(unanswered.messagesOf('warning')[0], /gallery list may be incomplete/);
+    assert.match(unanswered.messagesOf('warning')[0], /gallery list.*Failed to fetch/);
     assert.deepEqual(unanswered.names(), ['card.png']);
 });
 

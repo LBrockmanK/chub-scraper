@@ -5,10 +5,9 @@
 
 import { test, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
-import * as lib from '../lib.js';
 import {
     simulate, runImport, assertNothingWrittenOver, chubCard, bobWith, png, avif, textBytes, cardAddress, markerOf,
-    galleryOf, galleryPicture, jsonAnswer, simulatedLockTool, failingLockTool,
+    galleryOf, galleryPicture, jsonAnswer, simulatedLockTool, failingLockTool, LISTED_VIDEO_FORMATS,
 } from './helpers/simulated-sillytavern.js';
 import { installMediaTools, removeMediaTools, STILL_BYTES } from './helpers/media-tools.js';
 
@@ -22,6 +21,20 @@ function failFirstMessageOnce(failure) {
         failed = true;
         return failure;
     };
+}
+
+/** Runs an import and calls `beforeText` with the bytes each time the text for an upload is made. */
+async function runImportWatchingTexts(world, beforeText) {
+    const makeText = globalThis.btoa;
+    globalThis.btoa = (binary) => {
+        beforeText(new Uint8Array(Buffer.from(binary, 'latin1')));
+        return makeText(binary);
+    };
+    try {
+        await runImport(world);
+    } finally {
+        globalThis.btoa = makeText;
+    }
 }
 
 afterEach(() => {
@@ -163,7 +176,8 @@ test('imports into two folders run at the same time', async () => {
 
 test('an import that finds the lock held sends no request, and can start once the lock is free', async () => {
     const locks = simulatedLockTool();
-    const world = simulate({ locks });
+    // Two characters whose folder names are one folder on disk.
+    const world = simulate({ locks, characters: [{ name: 'Bob', card: chubCard() }, { name: 'BOB?', card: chubCard() }] });
     // A first import shows the name of the folder's lock.
     let lockName;
     world.onList = () => { [lockName] = locks.held; };
@@ -171,10 +185,13 @@ test('an import that finds the lock held sends no request, and can start once th
     const sentBefore = world.requests.length;
 
     locks.held.add(lockName);
-    await page.click();
-    assert.equal(locks.refused, 1);
-    assert.deepEqual(world.requests.slice(sentBefore), []);
-    assert.match(world.messages.at(-1).text, /already running/);
+    for (const [selected, refusals] of [[0, 1], [1, 2]]) {
+        world.selected = selected;
+        await page.click();
+        assert.equal(locks.refused, refusals);
+        assert.deepEqual(world.requests.slice(sentBefore), []);
+        assert.equal(world.messages.filter(({ text }) => text.includes('already running')).length, refusals);
+    }
 
     locks.held.delete(lockName);
     await page.click();
@@ -227,17 +244,8 @@ test('the text for an upload is made after the listing before the save, and only
     world.onWeb = (address) => {
         if (address === cardAddress()) world.files.set('from_the_other_import.png', CARD_PICTURE);
     };
-    const makeText = globalThis.btoa;
     const madeAfter = [];
-    globalThis.btoa = (binary) => {
-        madeAfter.push(world.requests.length);
-        return makeText(binary);
-    };
-    try {
-        await runImport(world);
-    } finally {
-        globalThis.btoa = makeText;
-    }
+    await runImportWatchingTexts(world, () => { madeAfter.push(world.requests.length); });
 
     assert.equal(world.uploads.length, 2);
     // The requests directly before and directly after each text was made.
@@ -245,6 +253,18 @@ test('the text for an upload is made after the listing before the save, and only
         ['/api/images/list', '/api/images/upload'],
         ['/api/images/list', '/api/images/upload'],
     ]);
+});
+
+test('the file name is chosen before the text for the upload is made', async () => {
+    const [first, second] = ['https://pictures.test/a.png', 'https://pictures.test/b.png'];
+    const world = simulate({ characters: bobWith(first, second) });
+    await runImportWatchingTexts(world, (bytes) => {
+        if (Buffer.compare(bytes, png(first)) === 0) throw new Error('The text could not be made');
+    });
+
+    // The first picture had taken the number 1 when its text failed.
+    assert.deepEqual(world.files, new Map([['card.png', CARD_PICTURE], ['first_message_02.png', png(second)]]));
+    assert.deepEqual(world.messages, [{ kind: 'info', text: '2 added, 1 failed' }]);
 });
 
 test('a picture whose only copy was removed during the import is saved again', async () => {
@@ -348,9 +368,9 @@ test('a finished conversion in another letter case is found, and the clip is not
 });
 
 test('every kind of video file in the folder is listed, and none is read', async () => {
-    const clips = [...lib.VIDEO_EXTENSIONS].map((ext, i) => ({ ext, address: `https://pictures.test/${i}.avif`, bytes: avif(`clip ${i}`) }));
+    const clips = LISTED_VIDEO_FORMATS.map((format, i) => ({ format, address: `https://pictures.test/${i}.avif`, bytes: avif(`clip ${i}`) }));
     const files = {};
-    for (const { ext, bytes } of clips) files[`clip_${await markerOf(bytes)}${ext}`] = textBytes('earlier');
+    for (const { format, bytes } of clips) files[`clip_${await markerOf(bytes)}.${format}`] = textBytes('earlier');
     const world = simulate({
         characters: bobWith(...clips.map(({ address }) => address)),
         files,
@@ -493,6 +513,24 @@ test('a picture with the bytes of a still picture that this import saved is not 
         assert.equal(world.copiesOf(STILL_BYTES), 1);
         assert.deepEqual(world.messagesOf('info'), [`2 added (${detail}), 1 skipped`]);
     }
+});
+
+test('a clip found at two addresses becomes one poster, and its still picture is made once', async () => {
+    const [first, second] = ['https://pictures.test/a.avif', 'https://pictures.test/b.avif'];
+    const clip = { bytes: avif('clip'), type: 'image/avif' };
+    const world = simulate({ characters: bobWith(first, second), web: { [first]: clip, [second]: clip } });
+    installMediaTools({ videoTools: false });
+    const { createImageBitmap } = globalThis;
+    let stillPictures = 0;
+    globalThis.createImageBitmap = (source) => {
+        stillPictures++;
+        return createImageBitmap(source);
+    };
+    await runImport(world);
+
+    assert.equal(stillPictures, 1);
+    assert.deepEqual(world.names(), ['card.png', `first_message_01_${await markerOf(clip.bytes)}_poster.png`]);
+    assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only), 1 skipped']);
 });
 
 test('a second import of the same card saves nothing', async () => {
