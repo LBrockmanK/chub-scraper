@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = new URL('../', import.meta.url);
@@ -22,18 +22,21 @@ describe('repository', () => {
         const named = [manifest.js, manifest.css].filter(Boolean);
         assert.ok(named.length > 0, 'the manifest names no file');
         for (const file of named) {
-            assert.ok(existsSync(fileURLToPath(new URL(file, ROOT))), `${file} is named by the manifest and missing`);
+            const path = fileURLToPath(new URL(file, ROOT));
+            assert.ok(existsSync(path) && statSync(path).isFile(), `${file} is named by the manifest and is not a file`);
         }
     });
 
     it('the README describes the manifest and every module at the repository root', () => {
-        const items = readmeSection('Files').split(/^- /m).slice(1);
+        // An item ends at its first blank line: a later paragraph is not its description.
+        const items = readmeSection('Files').split(/^- /m).slice(1).map(item => item.split(/\n\s*\n/)[0]);
         const modules = readdirSync(ROOT).filter(name => name.endsWith('.js'));
         assert.ok(modules.length > 0, 'no module found at the repository root');
         for (const name of ['manifest.json', ...modules]) {
             const item = items.find(text => text.startsWith(`\`${name}\``));
             assert.ok(item, `the Files section has no item for ${name}`);
-            const words = item.slice(name.length + 2).match(/[A-Za-z]+/g) ?? [];
+            // Split at white space, so a file name such as `avif.js` is one word.
+            const words = item.slice(name.length + 2).split(/\s+/).filter(word => /[A-Za-z]/.test(word));
             assert.ok(words.length >= 5, `the item for ${name} does not describe it`);
         }
     });
@@ -46,14 +49,21 @@ describe('repository', () => {
     });
 
     it('the use section of the README quotes the tooltip of the button', () => {
-        const tooltip = 'Fetch images from Chub.ai';
-        assert.ok(readmeSection('Use').includes(tooltip), 'the README does not quote the tooltip');
-        assert.ok(read('index.js').includes(tooltip), 'index.js no longer holds the quoted tooltip');
+        // Each text index.js writes to the button's tooltip, except the disabled state's.
+        const assignments = /(classList\.add\('disabled'\);\s*)?btn\.title = (['"`])(.*?)\2;/g;
+        const idle = [...read('index.js').matchAll(assignments)]
+            .filter(match => !match[1])
+            .map(match => match[3]);
+        assert.equal(idle.length, 2, 'index.js no longer assigns the idle tooltip twice');
+        const use = readmeSection('Use');
+        for (const tooltip of idle) {
+            assert.ok(use.includes(`"${tooltip}"`), `the README does not quote the tooltip "${tooltip}"`);
+        }
     });
 
     it('the README names the CORS proxy setting and the test command', () => {
         assert.ok(readmeSection('CORS proxy').includes('enableCorsProxy'), 'the README does not name the setting');
         assert.ok(read('index.js').includes('enableCorsProxy'), 'index.js no longer names the setting');
-        assert.ok(readmeSection('Tests').includes('node --test'), 'the README does not give the test command');
+        assert.ok(readmeSection('Tests').includes('`node --test`'), 'the README does not give the test command');
     });
 });

@@ -28,17 +28,19 @@ The manifest and the modules stay at the repository root, because SillyTavern re
 
 ## Use
 
-The button has a cloud-download icon and the tooltip "Fetch images from Chub.ai". While it runs, the tooltip shows the progress. At the end a message counts the pictures added, skipped and failed.
+The button has a cloud-download icon and the tooltip "Fetch images from Chub.ai". While it runs, the tooltip shows the progress.
 
 A later run skips a picture that needs no conversion when its bytes equal those of a file in the folder that the run could read and that has no video name. It skips an AVIF when an earlier run converted the same bytes and the converted file is still in the folder under the name that run gave it.
 
 The check has gaps:
 
 - When SillyTavern answers the request for the folder's list with an error, the run treats the folder as empty.
-- A file that cannot be read, or that has a video name, is not compared. A picture with the same bytes is then imported again.
+- The bytes of a file that cannot be read, or that has a video name, are not compared. A picture with the same bytes can then be imported again. The check by name for a converted AVIF still works for such a file.
 - A `_poster` still does not count as the converted file. The next run tries the conversion again. It writes no second `_poster` still when the result is again such a still.
 
-When pictures were added, the gallery window closes. Open it again to see them.
+When the import runs to its end, a message counts the pictures added, skipped and failed. If pictures were added, the gallery window then closes. Open it again to see them.
+
+An import that stops early with an error shows the error in place of the counts and leaves the window open. The proxy message below is one such error. Pictures added before the error stay in the folder.
 
 ## AVIF pictures
 
@@ -54,7 +56,7 @@ The extension asks Chub and the picture hosts from the browser first. It uses Si
 
     CORS proxy is disabled. Set enableCorsProxy: true in config.yaml and restart SillyTavern.
 
-To turn the proxy on, set `enableCorsProxy: true` in `config.yaml`, or start SillyTavern with `--corsProxy`. Then restart SillyTavern.
+To turn the proxy on, set `enableCorsProxy: true` in `config.yaml`, then restart SillyTavern. Or start SillyTavern with `--corsProxy`. That option works for the run it starts, so give it at each start.
 
 ## Tests
 
