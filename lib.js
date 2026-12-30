@@ -164,6 +164,35 @@ const IMAGE_EXTENSIONS = new Set(Object.values(MIME_TO_EXT));
 
 const EXT_ALIASES = { '.jpeg': '.jpg' };
 
+/**
+ * True when the bytes start with an ISO-BMFF `ftyp` box that lists an AVIF brand,
+ * as its major brand or among its compatible brands. Nothing outside the box is read.
+ */
+function isAvifFtyp(bytes) {
+    const text = (at) => String.fromCharCode(...bytes.subarray(at, at + 4));
+    if (bytes.length < 12 || text(4) !== 'ftyp') return false;
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let size = view.getUint32(0);
+    let header = 8;
+    if (size === 1) {
+        // The size stands in the next eight bytes as a 64-bit number.
+        if (bytes.length < 16) return false;
+        size = Number(view.getBigUint64(8));
+        header = 16;
+    } else if (size === 0) {
+        size = bytes.length; // the box runs to the end of the file
+    }
+    const end = Math.min(size, bytes.length);
+
+    // Major brand, then four bytes of minor version (not a brand), then compatible brands.
+    for (let at = header; at + 4 <= end; at += at === header ? 8 : 4) {
+        const brand = text(at);
+        if (brand === 'avif' || brand === 'avis') return true;
+    }
+    return false;
+}
+
 function extFromMagicBytes(buffer) {
     if (!buffer || buffer.byteLength < 12) return null;
     const bytes = new Uint8Array(buffer);
@@ -173,8 +202,7 @@ function extFromMagicBytes(buffer) {
     if (bytes[0] === 0x42 && bytes[1] === 0x4D) return '.bmp';
     if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
         bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return '.webp';
-    const str4to12 = String.fromCharCode(...bytes.slice(4, 12));
-    if (str4to12.includes('ftyp') && (str4to12.includes('avif') || str4to12.includes('avis'))) return '.avif';
+    if (isAvifFtyp(bytes)) return '.avif';
     return null;
 }
 
