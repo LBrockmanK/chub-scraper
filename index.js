@@ -382,6 +382,10 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
                 const conversion = await convertAvif(buffer, (frame, total) => {
                     onProgress(`Converting ${i + 1}/${imageEntries.length} (frame ${frame}/${total})...`);
                 });
+                // Written at once: the steps up to the saved still picture can fail or skip it.
+                if (conversion.retryable === true) {
+                    console.warn(`[Chub Gallery] This import made no video of this clip (${conversion.reason}): ${entry.url}`);
+                }
                 uploadBuffer = conversion.buffer;
                 uploadExt = conversion.ext;
                 convertedKind = conversion.kind;
@@ -392,9 +396,6 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
                 isPoster = conversion.retryable === true;
                 posterReason = conversion.reason;
             }
-            // Only for a poster that is in the folder, whether saved now or earlier.
-            const logPoster = () => console.warn(`[Chub Gallery] Only a still picture for now (${posterReason}), a later import can improve it: ${entry.url}`);
-
             // SillyTavern's upload writes over a file of the same name, so the
             // folder is listed again directly before the upload. The dedup test and
             // the name then rest on what is there now.
@@ -406,7 +407,6 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
             // At most one poster per source clip — otherwise a browser that can
             // never convert would add a fresh one on every import.
             if (isPoster && filenamesContainPoster(finishedNames(), marker)) {
-                logPoster();
                 result.skipped++;
                 continue;
             }
@@ -442,7 +442,6 @@ async function importPictures(imageEntries, galleryFolder, record, result, onPro
             } else if (isPoster) {
                 result.posters++;
                 result.posterReasons.add(posterReason);
-                logPoster();
             } else if (convertedKind === 'still') {
                 result.stills++;
             }

@@ -8,7 +8,7 @@ import { strict as assert } from 'node:assert';
 import * as avifModule from '../avif.js';
 import {
     simulate, runImport, assertNothingWrittenOver, chubCard, bobWith, png, avif, textBytes, cardAddress,
-    galleryOf, galleryPicture, markerOf, REQUEST_HEADERS,
+    galleryOf, galleryPicture, markerOf, jsonAnswer, REQUEST_HEADERS,
 } from './helpers/simulated-sillytavern.js';
 import { installMediaTools, removeMediaTools, STILL_BYTES } from './helpers/media-tools.js';
 
@@ -224,19 +224,19 @@ test('the log names the picture and the reason when the browser lacks the video 
 test('the log names the picture and the reason when the browser cannot decode AVIF',
     () => logNamesPictureAndReason({ decodesAvif: false }, 'avif-decode-unsupported'));
 
-/** The log lines that call the clip a still picture which a later import can improve. */
-const stillPictureLines = world => world.log.filter(({ kind, text }) => kind === 'warn' && text.includes(CLIP));
+/** The warning lines that name the clip. */
+const clipWarnings = world => world.log.filter(({ kind, text }) => kind === 'warn' && text.includes(CLIP));
 
 test('the log names a clip that is skipped because its poster is already in the folder', async () => {
     const world = simulate({ characters: bobWith(CLIP), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } });
     installMediaTools({ videoTools: false });
     const page = await runImport(world);
-    assert.equal(stillPictureLines(world).length, 1);
+    assert.equal(clipWarnings(world).length, 1);
 
     await page.click();
     assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)', '2 skipped']);
-    assert.equal(stillPictureLines(world).length, 2);
-    assert.match(stillPictureLines(world)[1].text, /no-webcodecs/);
+    assert.equal(clipWarnings(world).length, 2);
+    assert.match(clipWarnings(world)[1].text, /no-webcodecs/);
     assert.equal(world.messagesOf('warning').length, 1);
 });
 
@@ -252,13 +252,51 @@ test('the log does not speak of a still picture when a finished conversion was f
     };
     await runImport(found);
     assert.deepEqual(found.messages, [{ kind: 'info', text: '1 added, 1 skipped' }]);
-    assert.deepEqual(stillPictureLines(found), []);
+    assertReasonOnly(found);
 
     const refused = simulate(clipOnly);
     refused.failUpload = ({ filename }) => (filename === 'card' ? null : { status: 500 });
     await runImport(refused);
     assert.deepEqual(refused.messages, [{ kind: 'info', text: '1 added, 1 failed' }]);
-    assert.deepEqual(stillPictureLines(refused), []);
+    assertReasonOnly(refused);
+});
+
+/** One warning names the clip. It gives the reason and does not speak of a still picture. */
+function assertReasonOnly(world) {
+    const [line, ...further] = clipWarnings(world);
+    assert.deepEqual(further, []);
+    assert.match(line?.text ?? '', /no-webcodecs/);
+    assert.doesNotMatch(line.text, /still|poster/i);
+}
+
+test('the log gives the reason when the upload of the still picture fails or the folder cannot be listed before it', async () => {
+    const clipOnly = { characters: bobWith(CLIP), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } };
+    installMediaTools({ videoTools: false });
+
+    const refused = simulate(clipOnly);
+    refused.failUpload = ({ filename }) => (filename === 'card' ? null : { status: 500 });
+    await runImport(refused);
+    assert.deepEqual(refused.messages, [{ kind: 'info', text: '1 added, 1 failed' }]);
+    assertReasonOnly(refused);
+
+    // The listing fails from the download of the clip on, so the next one is the one before the save.
+    const unlisted = simulate(clipOnly);
+    let clipAsked = false;
+    unlisted.onWeb = (address) => {
+        if (address === CLIP) clipAsked = true;
+    };
+    unlisted.onList = () => (clipAsked ? jsonAnswer(500, { error: 'Unable to retrieve files' }) : null);
+    await runImport(unlisted);
+    assert.equal(unlisted.uploads.length, 1);
+    assert.equal(unlisted.messagesOf('error').length, 1);
+    assertReasonOnly(unlisted);
+
+    // The control: a still picture that is the final answer gets no such line.
+    installMediaTools({ isAnimated: () => false });
+    const final = simulate(clipOnly);
+    await runImport(final);
+    assert.deepEqual(final.messages, [{ kind: 'info', text: '2 added (1 as still frames)' }]);
+    assert.deepEqual(clipWarnings(final), []);
 });
 
 test('the message about posters gives only the reasons of posters that were saved', async () => {
