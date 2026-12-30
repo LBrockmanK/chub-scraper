@@ -61,16 +61,22 @@ export function hasWebCodecs() {
         && typeof OffscreenCanvas !== 'undefined';
 }
 
+function timeLimitError(step) {
+    return new Error(`AVIF time limit reached ${step}`);
+}
+
 /**
  * Fails when the clock has passed `deadline`. A browser delays the timers of a
  * hidden tab, so a timer alone does not hold the limit.
  */
 function checkDeadline(deadline, step) {
-    if (Date.now() > deadline) throw new Error(`AVIF time limit reached ${step}`);
+    if (Date.now() > deadline) throw timeLimitError(step);
 }
 
 /**
  * Waits for `pending`, but not past `deadline`, a moment on Date.now()'s clock.
+ * An answer counts only when the clock has not passed the limit as it arrives,
+ * whether or not the timer has run by then.
  *
  * The browser's media tools take no abort signal, so the step itself runs on. A
  * result that arrives after the limit goes to `discard`, to be closed there.
@@ -81,12 +87,19 @@ async function withDeadline(deadline, pending, step, discard) {
     const limit = new Promise((_resolve, reject) => {
         timer = setTimeout(() => {
             expired = true;
-            reject(new Error(`AVIF time limit reached ${step}`));
+            reject(timeLimitError(step));
         }, Math.max(0, deadline - Date.now()));
     });
+    // Discards the answer that the timer beat. The one that beats a delayed timer
+    // is discarded below; `expired` is false for it, so none is discarded twice.
     pending.then(value => { if (expired) discard?.(value); }, () => {});
     try {
-        return await Promise.race([pending, limit]);
+        const value = await Promise.race([pending, limit]);
+        if (Date.now() > deadline) {
+            discard?.(value);
+            throw timeLimitError(step);
+        }
+        return value;
     } finally {
         clearTimeout(timer);
     }
@@ -146,6 +159,9 @@ const PROGRESS_EVERY = 16;
 const FALLBACK_FRAME_DURATION_US = 33333; // ~30fps, only if a frame reports none
 
 let codecPromise = null;
+// A codec that a probe found within the limit. It is kept apart from the probe,
+// so that a late "no codec" of an abandoned probe cannot take it away.
+let foundCodec = null;
 
 /**
  * Pick a codec the browser can actually encode, once per session.
@@ -184,6 +200,24 @@ async function selectCodec() {
     return result;
 }
 
+/** The codec for a clip: the one already found, or the answer of a probe before `deadline`. */
+async function codecWithin(deadline) {
+    if (foundCodec) return foundCodec;
+    const answer = selectCodec();
+    // Read at once: this is the probe that the call above waits for.
+    const probe = codecPromise;
+    try {
+        const codec = await withDeadline(deadline, answer, 'in the codec probe');
+        if (codec) foundCodec = codec;
+        return codec;
+    } catch (err) {
+        // A probe that does not answer in time must not be remembered for the next
+        // clip. Another clip may have started a newer one, which stays.
+        if (codecPromise === probe) codecPromise = null;
+        throw err;
+    }
+}
+
 /**
  * Decode every frame of an animated AVIF and re-encode it as WebM.
  * Throws on any failure; convertAvif turns that into a still frame.
@@ -203,6 +237,7 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
     // configured lazily, inside the loop.
     let encoder = null;
     let encoderError = null;
+    let wakeQueueWait = () => {};
     let width = 0;
     let height = 0;
     let frameDurationUs = FALLBACK_FRAME_DURATION_US;
@@ -222,7 +257,6 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
                 late => late.image.close(),
             );
             try {
-                checkDeadline(deadline, `at frame ${i}`);
                 if (i === 0) {
                     // The size limit is on the picture as decoded, before the trim.
                     const { displayWidth, displayHeight } = image;
@@ -237,13 +271,7 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
                     // Frames longer than two seconds would round to a rate of 0.
                     const framerate = Math.max(1, Math.round(1000000 / frameDurationUs));
 
-                    try {
-                        selected = await withDeadline(deadline, selectCodec(), 'in the codec probe');
-                    } catch (err) {
-                        // A probe that does not return must not be remembered for the next clip.
-                        codecPromise = null;
-                        throw err;
-                    }
+                    selected = await codecWithin(deadline);
                     if (!selected) throw new Error('No supported video encoder codec');
 
                     encoder = new VideoEncoder({
@@ -252,7 +280,10 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
                             chunk.copyTo(data);
                             chunks.push({ data, timestampUs: chunk.timestamp, key: chunk.type === 'key' });
                         },
-                        error: (err) => { encoderError = err; },
+                        error: (err) => {
+                            encoderError = err;
+                            wakeQueueWait();
+                        },
                     });
                     encoder.configure({
                         codec: selected.codec,
@@ -284,7 +315,11 @@ async function encodeAnimation(decoder, track, deadline, onProgress) {
 
             if (i % PROGRESS_EVERY === 0) onProgress?.(i + 1, frameCount);
             while (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
-                await new Promise(resolve => setTimeout(resolve, 0));
+                // An encoder error ends the pause at once: a hidden tab delays the timer.
+                await new Promise(resolve => {
+                    wakeQueueWait = resolve;
+                    setTimeout(resolve, 0);
+                });
                 if (encoderError) throw encoderError;
                 checkDeadline(deadline, `while the encoder's queue was full at frame ${i}`);
             }

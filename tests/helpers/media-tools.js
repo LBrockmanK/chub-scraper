@@ -14,8 +14,8 @@ export const ELEMENT_STILL_BYTES = new TextEncoder().encode('synthetic still pic
 /** An answer for a waiting step that never comes. */
 export const NEVER = () => new Promise(() => {});
 
-/** True while the page is one that installMediaTools made for the canvas element. */
-let ownDocument = false;
+/** The page that installMediaTools made for the canvas element, and the one that was there before. */
+let ownPage = null;
 
 /**
  * @param {object} [options]
@@ -68,7 +68,7 @@ export function installMediaTools({
     }
 
     if (canvasElement) {
-        ownDocument = true;
+        const before = globalThis.document;
         globalThis.document = {
             createElement(tag) {
                 if (tag !== 'canvas') throw new Error(`no stand-in for the element ${tag}`);
@@ -85,6 +85,7 @@ export function installMediaTools({
                 return element;
             },
         };
+        ownPage = { page: globalThis.document, before };
     }
 
     if (!videoTools) return seen;
@@ -159,6 +160,10 @@ export function installMediaTools({
 /** Back to plain Node, which has none of these tools. */
 export function removeMediaTools() {
     for (const name of NAMES) delete globalThis[name];
-    if (ownDocument) delete globalThis.document;
-    ownDocument = false;
+    // A page that someone else has installed since stays.
+    if (ownPage && globalThis.document === ownPage.page) {
+        if (ownPage.before === undefined) delete globalThis.document;
+        else globalThis.document = ownPage.before;
+    }
+    ownPage = null;
 }
