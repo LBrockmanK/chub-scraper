@@ -15,7 +15,8 @@ import { buildWebM } from './webm.js';
 export const AVIF_LIMITS = {
     maxFrames: 1200,        // 37s at 32fps — nothing legitimately ships that as an image
     maxPixels: 4096 * 4096,
-    deadlineMs: 60000,      // per-image wall-clock budget
+    deadlineMs: 60000,      // wall-clock budget of the video path: no video is kept that is finished later
+    stillDeadlineMs: 30000, // the still picture's own budget, so one picture cannot hold the import
 };
 
 const BITS_PER_PIXEL_PER_FRAME = 0.1;
@@ -60,20 +61,98 @@ export function hasWebCodecs() {
         && typeof OffscreenCanvas !== 'undefined';
 }
 
+function timeLimitError(step) {
+    return new Error(`AVIF time limit reached ${step}`);
+}
+
+/**
+ * Fails when the clock has reached `deadline`. A browser delays the timers of a
+ * hidden tab, so a timer alone does not hold the limit.
+ */
+function checkDeadline(deadline, step) {
+    if (Date.now() >= deadline) throw timeLimitError(step);
+}
+
+/**
+ * Waits for `pending`, but not until `deadline`, a moment on Date.now()'s clock.
+ * An answer counts only when the clock has not reached the limit as it arrives,
+ * whether or not the timer has run by then. When the limit is reached already, the
+ * wait fails at once, because a delayed timer would hold it open.
+ *
+ * The browser's media tools take no abort signal, so the step itself runs on. A
+ * result that arrives after the limit goes to `discard`, to be closed there.
+ */
+async function withDeadline(deadline, pending, step, discard) {
+    const timeLeft = deadline - Date.now();
+    let expired = timeLeft <= 0;
+    // Discards the answer of a wait that has already failed. The one that beats a
+    // delayed timer is discarded below; `expired` is false for it, so none is
+    // discarded twice. A late rejection is ignored.
+    pending.then(value => { if (expired) discard?.(value); }, () => {});
+    if (expired) throw timeLimitError(step);
+
+    let timer;
+    const limit = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+            expired = true;
+            reject(timeLimitError(step));
+        }, timeLeft);
+    });
+    try {
+        const value = await Promise.race([pending, limit]);
+        if (Date.now() >= deadline) {
+            discard?.(value);
+            throw timeLimitError(step);
+        }
+        return value;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * The bitmap as the bytes of a PNG. Draws on an OffscreenCanvas where the browser
+ * has a whole one, and otherwise on a canvas element that stays off the page.
+ */
+async function encodePng(bitmap) {
+    if (typeof OffscreenCanvas !== 'undefined') {
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const ctx = canvas.getContext('2d');
+        if (ctx && typeof canvas.convertToBlob === 'function') {
+            ctx.drawImage(bitmap, 0, 0);
+            const blob = await canvas.convertToBlob({ type: 'image/png' });
+            return blob.arrayBuffer();
+        }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    return blob.arrayBuffer();
+}
+
 /**
  * First frame of an AVIF as a PNG.
  *
- * Uses createImageBitmap rather than ImageDecoder so it works in any browser
- * that can render AVIF at all — which is the point of it being the fallback.
+ * Uses createImageBitmap rather than ImageDecoder, as the fallback must work
+ * where WebCodecs does not. It needs a browser whose createImageBitmap decodes
+ * AVIF, and one of two canvases: an OffscreenCanvas that gives a 2D context and
+ * has convertToBlob, or a canvas element with toBlob.
+ *
+ * Fails after AVIF_LIMITS.stillDeadlineMs.
  */
 export async function extractStillFrame(buffer) {
-    const bitmap = await createImageBitmap(new Blob([buffer], { type: 'image/avif' }));
+    const deadline = Date.now() + AVIF_LIMITS.stillDeadlineMs;
+    const bitmap = await withDeadline(
+        deadline,
+        createImageBitmap(new Blob([buffer], { type: 'image/avif' })),
+        'while decoding the still picture',
+        late => late.close(),
+    );
     try {
-        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(bitmap, 0, 0);
-        const blob = await canvas.convertToBlob({ type: 'image/png' });
-        return { buffer: await blob.arrayBuffer(), ext: '.png', kind: 'still' };
+        const png = await withDeadline(deadline, encodePng(bitmap), 'while drawing the still picture');
+        return { buffer: png, ext: '.png', kind: 'still' };
     } finally {
         bitmap.close();
     }
@@ -85,6 +164,13 @@ const PROGRESS_EVERY = 16;
 const FALLBACK_FRAME_DURATION_US = 33333; // ~30fps, only if a frame reports none
 
 let codecPromise = null;
+// The probe that conversions wait for: the promise that selectCodec returned.
+// Only codecWithin reads and writes it. selectCodec cannot clear it, so a late
+// "no codec" of an abandoned probe leaves a newer one in place.
+let runningProbe = null;
+// A codec that a probe answered within a conversion's limit. It is kept apart
+// from the probe, which another conversion with less time left may drop.
+let foundCodec = null;
 
 /**
  * Pick a codec the browser can actually encode, once per session.
@@ -123,11 +209,35 @@ async function selectCodec() {
     return result;
 }
 
+/** The codec for a clip: the one already found, or the answer of a probe before `deadline`. */
+async function codecWithin(deadline) {
+    if (foundCodec) return foundCodec;
+    if (!runningProbe) {
+        // codecPromise may still hold an abandoned probe, which selectCodec
+        // would wait for again.
+        codecPromise = null;
+        runningProbe = selectCodec();
+    }
+    const probe = runningProbe;
+    // A probe that does not answer in time, or finds no codec, must not be
+    // remembered for the next clip. A newer one, started since, stays.
+    const drop = () => { if (runningProbe === probe) runningProbe = null; };
+    try {
+        const codec = await withDeadline(deadline, probe, 'in the codec probe');
+        if (codec) foundCodec = codec;
+        else drop();
+        return codec;
+    } catch (err) {
+        drop();
+        throw err;
+    }
+}
+
 /**
  * Decode every frame of an animated AVIF and re-encode it as WebM.
  * Throws on any failure; convertAvif turns that into a still frame.
  */
-async function encodeAnimation(decoder, track, onProgress) {
+async function encodeAnimation(decoder, track, deadline, onProgress) {
     const frameCount = track.frameCount;
 
     // Every frame index is decoded EXACTLY ONCE, including frame 0. Firefox's
@@ -142,6 +252,7 @@ async function encodeAnimation(decoder, track, onProgress) {
     // configured lazily, inside the loop.
     let encoder = null;
     let encoderError = null;
+    let wakeQueueWait = () => {};
     let width = 0;
     let height = 0;
     let frameDurationUs = FALLBACK_FRAME_DURATION_US;
@@ -149,28 +260,33 @@ async function encodeAnimation(decoder, track, onProgress) {
     const chunks = [];
 
     try {
-        const deadline = Date.now() + AVIF_LIMITS.deadlineMs;
         let timestampUs = 0;
 
         for (let i = 0; i < frameCount; i++) {
             if (encoderError) throw encoderError;
-            if (Date.now() > deadline) {
-                throw new Error(`AVIF conversion exceeded ${AVIF_LIMITS.deadlineMs}ms at frame ${i}`);
-            }
 
-            const { image } = await decoder.decode({ frameIndex: i });
+            const { image } = await withDeadline(
+                deadline,
+                decoder.decode({ frameIndex: i }),
+                `while decoding frame ${i}`,
+                late => late.image.close(),
+            );
             try {
                 if (i === 0) {
-                    ({ width, height } = evenAlign(image.displayWidth, image.displayHeight));
-                    frameDurationUs = image.duration || FALLBACK_FRAME_DURATION_US;
-
-                    if (exceedsLimits({ frameCount, width, height })) {
+                    // The size limit is on the picture as decoded, before the trim.
+                    const { displayWidth, displayHeight } = image;
+                    if (exceedsLimits({ frameCount, width: displayWidth, height: displayHeight })) {
                         throw new AvifTooLargeError(
-                            `AVIF exceeds conversion limits: ${frameCount} frames at ${width}x${height}`,
+                            `AVIF exceeds conversion limits: ${frameCount} frames at ${displayWidth}x${displayHeight}`,
                         );
                     }
 
-                    selected = await selectCodec();
+                    ({ width, height } = evenAlign(displayWidth, displayHeight));
+                    frameDurationUs = image.duration || FALLBACK_FRAME_DURATION_US;
+                    // Frames longer than two seconds would round to a rate of 0.
+                    const framerate = Math.max(1, Math.round(1000000 / frameDurationUs));
+
+                    selected = await codecWithin(deadline);
                     if (!selected) throw new Error('No supported video encoder codec');
 
                     encoder = new VideoEncoder({
@@ -179,14 +295,17 @@ async function encodeAnimation(decoder, track, onProgress) {
                             chunk.copyTo(data);
                             chunks.push({ data, timestampUs: chunk.timestamp, key: chunk.type === 'key' });
                         },
-                        error: (err) => { encoderError = err; },
+                        error: (err) => {
+                            encoderError = err;
+                            wakeQueueWait();
+                        },
                     });
                     encoder.configure({
                         codec: selected.codec,
                         width,
                         height,
-                        bitrate: computeBitrate(width, height, Math.round(1000000 / frameDurationUs)),
-                        framerate: Math.round(1000000 / frameDurationUs),
+                        bitrate: computeBitrate(width, height, framerate),
+                        framerate,
                         latencyMode: 'quality',
                     });
                 }
@@ -210,17 +329,25 @@ async function encodeAnimation(decoder, track, onProgress) {
             }
 
             if (i % PROGRESS_EVERY === 0) onProgress?.(i + 1, frameCount);
-            if (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
-                await new Promise(resolve => setTimeout(resolve, 0));
+            while (encoder.encodeQueueSize > QUEUE_HIGH_WATER) {
+                // An encoder error ends the pause at once: a hidden tab delays the timer.
+                const pause = new Promise(resolve => {
+                    wakeQueueWait = resolve;
+                    setTimeout(resolve, 0);
+                });
+                await withDeadline(deadline, pause, `while the encoder's queue was full at frame ${i}`);
+                if (encoderError) throw encoderError;
             }
         }
 
         if (!encoder) throw new Error('AVIF reported frames but none were decoded');
 
-        await encoder.flush();
+        await withDeadline(deadline, encoder.flush(), 'in the final flush');
         if (encoderError) throw encoderError;
 
         onProgress?.(frameCount, frameCount);
+        // Building the file has no wait that could be ended. It is not started when the limit is reached.
+        checkDeadline(deadline, 'before the file was built');
         const webm = buildWebM({
             width,
             height,
@@ -229,6 +356,8 @@ async function encodeAnimation(decoder, track, onProgress) {
             chunks,
             codec: selected.codecId,
         });
+        // The building takes time of its own, and a video that is finished too late is dropped too.
+        checkDeadline(deadline, 'while the file was built');
         // Safe only because concatBytes (webm.js) always allocates a new exact-size
         // array: byteOffset is 0 and the view spans the whole buffer. A subarray view
         // here would make arrayBufferToBase64 (index.js) silently append trailing
@@ -254,7 +383,8 @@ async function encodeAnimation(decoder, track, onProgress) {
  * a transient decode/encode failure. The caller must not let a retryable still
  * satisfy cross-run dedup, or one bad run permanently blocks the real conversion.
  *
- * Only a failure of the still path itself throws; the caller counts that as failed.
+ * Only a failure of the still path itself throws, its time limit included; the
+ * caller counts that as failed.
  *
  * @param {ArrayBuffer} buffer Original AVIF bytes.
  * @param {(frame: number, total: number) => void} [onProgress]
@@ -269,12 +399,16 @@ export async function convertAvif(buffer, onProgress) {
     if (hasWebCodecs()) {
         let decoder = null;
         try {
-            if (await ImageDecoder.isTypeSupported('image/avif')) {
+            const deadline = Date.now() + AVIF_LIMITS.deadlineMs;
+            const supported = await withDeadline(
+                deadline, ImageDecoder.isTypeSupported('image/avif'), 'in the test for AVIF support',
+            );
+            if (supported) {
                 decoder = new ImageDecoder({ data: buffer, type: 'image/avif' });
-                await decoder.tracks.ready;
+                await withDeadline(deadline, decoder.tracks.ready, 'in the wait for the track list');
                 const track = decoder.tracks.selectedTrack;
                 if (track?.animated && track.frameCount > 1) {
-                    return await encodeAnimation(decoder, track, onProgress);
+                    return await encodeAnimation(decoder, track, deadline, onProgress);
                 }
                 reason = 'not-animated';
                 retryable = false;
