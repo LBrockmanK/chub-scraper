@@ -124,8 +124,8 @@ describe('guessExtension reading an ftyp box', () => {
         // Content type and address disagree: the content type wins.
         assert.notEqual(guessExtension('https://example.com/photo.avif', 'image/png', avif), '.avif');
         assert.equal(guessExtension('https://example.com/photo.png', 'image/avif', avif), '.avif');
-        // With no content type, an .avif address wins over MP4 bytes.
-        const mp4 = toBuffer(ftyp('isom', ['isom', 'mp42']));
-        assert.equal(guessExtension('https://example.com/photo.avif', '', mp4), '.avif');
+        // With no content type, an .avif address wins over PNG bytes.
+        const png = toBuffer([0x89, ...ascii('PNG'), 0x0d, 0x0a, 0x1a, 0x0a, ...uint32(13)]);
+        assert.equal(guessExtension('https://example.com/photo.avif', '', png), '.avif');
     });
 });

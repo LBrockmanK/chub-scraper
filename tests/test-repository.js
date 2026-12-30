@@ -49,16 +49,11 @@ describe('repository', () => {
     });
 
     it('the use section of the README quotes the tooltip of the button', () => {
-        // Each text index.js writes to the button's tooltip, except the disabled state's.
-        const assignments = /(classList\.add\((['"])disabled\2\);\s*)?btn\.title\s*=\s*(['"`])(.*?)\3;/g;
-        const idle = [...read('index.js').matchAll(assignments)]
-            .filter(match => !match[1])
-            .map(match => match[4]);
-        assert.equal(idle.length, 2, 'index.js no longer assigns the idle tooltip twice');
-        const use = readmeSection('Use');
-        for (const tooltip of idle) {
-            assert.ok(use.includes(`"${tooltip}"`), `the README does not quote the tooltip "${tooltip}"`);
-        }
+        const quoted = readmeSection('Use').match(/\btooltip\s+"([^"]+)"/);
+        assert.ok(quoted, 'the Use section quotes no tooltip');
+        // Twice in index.js: the button's first tooltip and the one restored after a run.
+        const count = read('index.js').split(quoted[1]).length - 1;
+        assert.equal(count, 2, `index.js does not hold the tooltip "${quoted[1]}" exactly twice`);
     });
 
     it('the README names the CORS proxy setting and the test command', () => {
