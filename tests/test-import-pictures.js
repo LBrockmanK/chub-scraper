@@ -1,0 +1,224 @@
+/**
+ * What an import does with each picture: the download, the format, the conversion and the upload.
+ * index.js runs unchanged in a simulated browser.
+ */
+
+import { test, afterEach } from 'node:test';
+import { strict as assert } from 'node:assert';
+import * as avifModule from '../avif.js';
+import {
+    simulate, runImport, assertNothingWrittenOver, chubCard, png, avif, textBytes, cardAddress,
+    galleryOf, galleryPicture, markerOf, REQUEST_HEADERS,
+} from './helpers/simulated-sillytavern.js';
+import { installMediaTools, removeMediaTools, STILL_BYTES } from './helpers/media-tools.js';
+
+const PICTURE = 'https://pictures.test/portrait.png';
+const SECOND_ADDRESS = 'https://pictures.test/second.png';
+const CLIP = 'https://pictures.test/clip.avif';
+
+/** One character named Bob whose first message shows the pictures at these addresses. */
+const bobWith = (...addresses) => [{ name: 'Bob', card: chubCard({ first_mes: addresses.map(address => `<img src="${address}">`).join(' ') }) }];
+const uploadedNames = world => world.uploads.map(({ name, format }) => `${name}.${format}`);
+
+afterEach(() => {
+    removeMediaTools();
+    assertNothingWrittenOver();
+});
+
+/** Imports a picture from two addresses. The first gives the bad answer, the second the whole picture. */
+async function importWithBadFirstAnswer(badAnswer) {
+    const whole = png('whole');
+    const world = simulate({
+        characters: bobWith(PICTURE, SECOND_ADDRESS),
+        web: { [PICTURE]: badAnswer, [SECOND_ADDRESS]: { bytes: whole, type: 'image/png' } },
+    });
+    await runImport(world);
+
+    assert.deepEqual(world.messagesOf('info'), ['2 added, 1 failed']);
+    assert.equal(world.names().length, 2);
+    assert.equal(world.copiesOf(whole), 1);
+    return world;
+}
+
+// --- The format of a download ---
+
+test('a picture that is declared as text/html and is a PNG is still saved', async () => {
+    const address = 'https://pictures.test/portrait';
+    const world = simulate({ characters: bobWith(address), web: { [address]: { bytes: png('real'), type: 'text/html' } } });
+    await runImport(world);
+
+    assert.deepEqual(world.files.get('first_message_01.png'), png('real'));
+});
+
+test('an SVG address is uploaded, refused and counted as failed', async () => {
+    const address = 'https://pictures.test/badge.svg';
+    for (const type of ['image/svg+xml', 'text/plain']) {
+        const world = simulate({ characters: bobWith(address), web: { [address]: { bytes: textBytes('<svg/>'), type } } });
+        await runImport(world);
+
+        assert.deepEqual(uploadedNames(world), ['card.png', 'first_message_01.svg']);
+        assert.deepEqual(world.names(), ['card.png']);
+        assert.deepEqual(world.messagesOf('info'), ['1 added, 1 failed']);
+    }
+});
+
+// --- The browser first, then the proxy ---
+
+test('a picture the browser cannot read directly is fetched through the proxy', async () => {
+    const world = simulate({ characters: bobWith(PICTURE) });
+    world.onWeb = (address, via) => {
+        if (via === 'direct' && address === PICTURE) throw new TypeError('Failed to fetch');
+    };
+    await runImport(world);
+
+    assert.deepEqual(world.requestsTo(PICTURE).map(({ via }) => via), ['direct', 'proxy']);
+    assert.equal(world.copiesOf(png(PICTURE)), 1);
+});
+
+test('a picture host that answers with an error is not asked again through the proxy', async () => {
+    const world = simulate({ characters: bobWith(PICTURE), web: { [PICTURE]: { status: 403 } } });
+    await runImport(world);
+
+    assert.deepEqual(world.requestsTo(PICTURE).map(({ via }) => via), ['direct']);
+    assert.deepEqual(world.messagesOf('info'), ['1 added, 1 failed']);
+});
+
+test('with the proxy off the import stops and names the setting', async () => {
+    const world = simulate({ corsProxy: false });
+    world.onWeb = () => { throw new TypeError('Failed to fetch'); };
+    await runImport(world);
+
+    assert.deepEqual(world.uploads, []);
+    assert.equal(world.messagesOf('error').length, 1);
+    assert.match(world.messagesOf('error')[0], /enableCorsProxy/);
+});
+
+// --- Incomplete downloads ---
+
+test('a download that breaks off is not uploaded, and the same picture is saved from another address', async () => {
+    const world = await importWithBadFirstAnswer({ bytes: png('whole'), type: 'image/png', breaksOff: true });
+
+    assert.equal(world.uploads.length, 2);
+});
+
+test('an empty download is not saved, and the same picture is saved from another address', async () => {
+    const world = await importWithBadFirstAnswer({ type: 'image/png' });
+
+    assert.equal(world.copiesOf(new Uint8Array()), 0);
+});
+
+// --- The conversion ---
+
+test('a clip whose encoder fails is saved as a poster and converted by a later import', async () => {
+    const source = avif('clip');
+    const marker = await markerOf(source);
+    const world = simulate({ characters: bobWith(CLIP), web: { [CLIP]: { bytes: source, type: 'image/avif' } } });
+    installMediaTools({ encoderFails: true });
+    const page = await runImport(world);
+    const poster = `first_message_01_${marker}_poster.png`;
+    assert.deepEqual(world.names(), ['card.png', poster]);
+    assert.equal(world.messagesOf('warning').length, 1);
+
+    installMediaTools();
+    await page.click();
+    assert.deepEqual(world.names(), ['card.png', poster, `first_message_01_${marker}.webm`]);
+    assert.deepEqual(world.files.get(poster), STILL_BYTES);
+});
+
+test('a browser without the video tools saves a poster and the message says so', async () => {
+    const world = simulate({ characters: bobWith(CLIP), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } });
+    installMediaTools({ videoTools: false });
+    await runImport(world);
+
+    assert.equal(world.names('first_message').length, 1);
+    assert.deepEqual(world.messagesOf('info'), ['2 added (1 poster only)']);
+    assert.match(world.messagesOf('warning')[0], /1 animated clip.*no-webcodecs/);
+});
+
+test('a picture whose still frame fails counts as failed and the import goes on', async () => {
+    const world = simulate({ characters: bobWith(CLIP, PICTURE), web: { [CLIP]: { bytes: avif('clip'), type: 'image/avif' } } });
+    installMediaTools({ videoTools: false, stillFails: true });
+    await runImport(world);
+
+    assert.deepEqual(world.messagesOf('info'), ['2 added, 1 failed']);
+    assert.equal(world.copiesOf(png(PICTURE)), 1);
+});
+
+// --- A whole card ---
+
+test('a complete card is imported with the expected names, types and bytes', async () => {
+    const at = name => `https://pictures.test/${name}`;
+    const animated = avif('animated');
+    const plain = avif('not animated');
+    const twice = { bytes: png('served by two addresses'), type: 'image/png' };
+    const world = simulate({
+        characters: [{
+            name: 'Bob',
+            card: chubCard({
+                background: at('background.jpg'),
+                creator_notes: `<img src="${at('notes.webp')}"> ![clip](${at('animated.avif')}) ${at('plain.avif')} ${at('twice-a.png')}`,
+                // The address of the creator notes stands here a second time.
+                first_mes: `${at('notes.webp')} <img src="${at('greeting.gif')}"> ${at('twice-b.png')}`,
+                alternate_greetings: ['no picture here', `![second](${at('second-greeting.png')})`],
+                character_book: { entries: [{ content: `url(${at('lore.bmp')})` }] },
+            }),
+        }],
+        gallery: { every: galleryOf(26) },
+        web: {
+            [at('background.jpg')]: { bytes: png('background'), type: 'image/jpeg' },
+            [at('notes.webp')]: { bytes: png('notes'), type: 'image/webp' },
+            [at('animated.avif')]: { bytes: animated, type: 'image/avif' },
+            [at('plain.avif')]: { bytes: plain, type: 'image/avif' },
+            [at('greeting.gif')]: { bytes: png('greeting'), type: 'image/gif' },
+            [at('second-greeting.png')]: { bytes: png('second greeting'), type: 'image/png' },
+            [at('lore.bmp')]: { bytes: png('lore'), type: 'image/bmp' },
+            [at('twice-a.png')]: twice,
+            [at('twice-b.png')]: twice,
+        },
+    });
+    installMediaTools({ isAnimated: bytes => Buffer.compare(bytes, animated) === 0 });
+    const video = await avifModule.convertAvif(animated.slice().buffer);
+    assert.equal(video.kind, 'video');
+
+    const expected = new Map([
+        ['card.png', png(cardAddress())],
+        ['background.jpg', png('background')],
+        ...Array.from({ length: 26 }, (_, i) => [`gallery_${String(i + 1).padStart(2, '0')}.png`, png(galleryPicture(i))]),
+        ['description_01.webp', png('notes')],
+        [`description_02_${await markerOf(animated)}.webm`, new Uint8Array(video.buffer)],
+        [`description_03_${await markerOf(plain)}.png`, STILL_BYTES],
+        ['description_04.png', twice.bytes],
+        ['first_message_01.gif', png('greeting')],
+        ['greeting_2_01.png', png('second greeting')],
+        ['world_info_1_01.bmp', png('lore')],
+    ]);
+
+    const page = await runImport(world);
+    assert.deepEqual(world.names().sort(), [...expected.keys()].sort());
+    for (const [name, bytes] of expected) assert.deepEqual(new Uint8Array(world.files.get(name)), new Uint8Array(bytes), name);
+    assert.deepEqual(world.messages, [{ kind: 'info', text: '35 added (1 converted, 1 as still frames), 1 skipped' }]);
+
+    await page.click();
+    assert.equal(world.uploads.length, 35);
+    assert.deepEqual(world.messages.slice(1), [{ kind: 'info', text: '36 skipped' }]);
+});
+
+test('the upload and listing requests carry the folder, the type and SillyTavern\'s headers', async () => {
+    for (const [folder, expected] of [[undefined, 'Bob'], ['Bob\'s pictures', 'Bob\'s pictures']]) {
+        const world = simulate({ characters: [{ name: 'Bob', card: chubCard(), folder }] });
+        await runImport(world);
+
+        const listings = world.requestsTo('/api/images/list');
+        assert.ok(listings.length > 0);
+        for (const { body, headers } of listings) {
+            assert.deepEqual(body, { folder: expected, type: 3 });
+            assert.deepEqual(headers, REQUEST_HEADERS);
+        }
+        const [upload, ...further] = world.requestsTo('/api/images/upload');
+        assert.deepEqual(further, []);
+        assert.deepEqual(upload.body, {
+            image: Buffer.from(png(cardAddress())).toString('base64'), format: 'png', ch_name: expected, filename: 'card',
+        });
+        assert.deepEqual(upload.headers, REQUEST_HEADERS);
+    }
+});
