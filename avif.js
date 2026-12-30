@@ -214,14 +214,18 @@ async function encodeAnimation(decoder, track, onProgress) {
             const { image } = await decoder.decode({ frameIndex: i });
             try {
                 if (i === 0) {
-                    ({ width, height } = evenAlign(image.displayWidth, image.displayHeight));
-                    frameDurationUs = image.duration || FALLBACK_FRAME_DURATION_US;
-
-                    if (exceedsLimits({ frameCount, width, height })) {
+                    // The size limit is on the picture as decoded, before the trim.
+                    const { displayWidth, displayHeight } = image;
+                    if (exceedsLimits({ frameCount, width: displayWidth, height: displayHeight })) {
                         throw new AvifTooLargeError(
-                            `AVIF exceeds conversion limits: ${frameCount} frames at ${width}x${height}`,
+                            `AVIF exceeds conversion limits: ${frameCount} frames at ${displayWidth}x${displayHeight}`,
                         );
                     }
+
+                    ({ width, height } = evenAlign(displayWidth, displayHeight));
+                    frameDurationUs = image.duration || FALLBACK_FRAME_DURATION_US;
+                    // Frames longer than two seconds would round to a rate of 0.
+                    const framerate = Math.max(1, Math.round(1000000 / frameDurationUs));
 
                     selected = await selectCodec();
                     if (!selected) throw new Error('No supported video encoder codec');
@@ -238,8 +242,8 @@ async function encodeAnimation(decoder, track, onProgress) {
                         codec: selected.codec,
                         width,
                         height,
-                        bitrate: computeBitrate(width, height, Math.round(1000000 / frameDurationUs)),
-                        framerate: Math.round(1000000 / frameDurationUs),
+                        bitrate: computeBitrate(width, height, framerate),
+                        framerate,
                         latencyMode: 'quality',
                     });
                 }

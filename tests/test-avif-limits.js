@@ -128,3 +128,36 @@ test('a still picture that never arrives is ended by the time limit of the still
     installMediaTools({ videoTools: false, answers: { bitmap: after(60), convertToBlob: after(60) } });
     await assert.rejects(convert(), /time limit/);
 });
+
+// ---------------------------------------------------------------- the frame rate and the size
+
+test('frames longer than two seconds give a frame rate of at least 1', async () => {
+    const seen = installMediaTools({ frames: 2, width: 4096, height: 4096, durationUs: 3000000 });
+
+    const result = await convert();
+
+    assert.equal(result.kind, 'video');
+    assert.equal(seen.configs[0].framerate, 1);
+    // 4096 * 4096 pixels * 1 frame a second * 0.1 bits
+    assert.equal(seen.configs[0].bitrate, 1677722);
+});
+
+test('a picture one pixel over the size limit before trimming is a final still', async () => {
+    for (const [width, height] of [[4097, 4096], [4096, 4097]]) {
+        const seen = installMediaTools({ width, height });
+
+        const result = await convert();
+
+        assertStill(result, 'too-large', false);
+        assert.equal(seen.decodes, 1);
+        assert.equal(seen.encoded, 0);
+    }
+});
+
+test('a picture exactly at the size limit is converted', async () => {
+    installMediaTools({ frames: 2, width: 4096, height: 4096 });
+
+    const result = await convert();
+
+    assert.equal(result.kind, 'video');
+});
