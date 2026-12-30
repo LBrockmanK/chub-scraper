@@ -4,6 +4,7 @@ import {
     galleryImageUrlsFromResponse,
     galleryEntryCount,
     GALLERY_LIMITS,
+    galleryFolderOnDisk,
     galleryFileAddress,
     guessExtension,
     generateFilename,
@@ -183,18 +184,32 @@ async function listGalleryFolder(galleryFolder) {
     }
 }
 
+/** What an import knows about the gallery folder while it runs. */
+function newFolderRecord() {
+    return {
+        /** Name of each file to its content hash, or to null where the hash is not known. */
+        fileHashes: new Map(),
+        /** Names of files that could not be read. */
+        unreadable: new Set(),
+        /** Hash of the original bytes of each picture that this import saved, to its file name. */
+        batchHashes: new Map(),
+        /** Names of uploads that failed. SillyTavern may have left a part of a file under such a name. */
+        failedUploads: new Set(),
+    };
+}
+
+function includesName(names, name) {
+    const wanted = name.toLowerCase();
+    return [...names].some(other => other.toLowerCase() === wanted);
+}
+
 /**
- * Lists the gallery folder and brings the import's record of it up to date: a
- * name that is gone is dropped with its hash, and a file that the import has not
- * seen before is read and hashed.
- *
- * @param {string} galleryFolder
- * @param {{fileHashes: Map<string, string|null>, unreadable: Set<string>}} record
- *     `fileHashes` maps each file's name to its content hash, or to null where the
- *     hash is not known. `unreadable` holds the names of files that could not be read.
+ * Lists the gallery folder and brings the record of it up to date: a name that is
+ * gone is dropped with its hash, and a file that the import has not seen before is
+ * read and hashed.
  */
 async function getExistingGalleryHashes(galleryFolder, record) {
-    const { fileHashes, unreadable } = record;
+    const { fileHashes, unreadable, batchHashes, failedUploads } = record;
     const listed = new Set(await listGalleryFolder(galleryFolder));
 
     for (const file of [...fileHashes.keys()]) {
@@ -202,10 +217,15 @@ async function getExistingGalleryHashes(galleryFolder, record) {
         fileHashes.delete(file);
         unreadable.delete(file);
     }
+    for (const [hash, file] of [...batchHashes]) {
+        if (!listed.has(file)) batchHashes.delete(hash);
+    }
 
     for (const file of listed) {
         if (fileHashes.has(file)) continue;
         fileHashes.set(file, null);
+        // What a failed upload left is no finished picture, so its hash says nothing.
+        if (includesName(failedUploads, file)) continue;
         // Content-hash dedup only ever compares against files downloaded from Chub, and this
         // extension never downloads video (URL regex and MIME map only cover still formats), so
         // a video file's hash can never match anything. Skip the fetch-and-hash for it entirely —
@@ -287,16 +307,26 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
         galleryIncomplete: gallery.incomplete,
         entriesWithoutAddress: gallery.entriesWithoutAddress,
         unreadableFiles: 0,
+        incompleteFiles: [],
     };
     const imageEntries = extractRawImageUrls(node, gallery.urls);
     result.total = imageEntries.length;
     if (imageEntries.length === 0) return result;
 
+    const record = newFolderRecord();
     try {
-        await importPictures(imageEntries, galleryFolder, result, onProgress);
+        await importPictures(imageEntries, galleryFolder, record, result, onProgress);
     } catch (err) {
         if (err instanceof GalleryListingError) {
             err.message += ` ${counted(result.added, 'picture was', 'pictures were')} saved before that.`;
+        }
+        if (record.failedUploads.size > 0) {
+            const names = [...record.failedUploads];
+            for (const name of names) {
+                console.warn(`[Chub Gallery] The upload of ${name} failed. The file was not checked and may be incomplete.`);
+            }
+            err.message += ' These files come from failed uploads, may be incomplete and were not checked: '
+                + `${names.join(', ')}.`;
         }
         throw err;
     }
@@ -304,14 +334,12 @@ async function fetchAndImportImages(characterId, galleryFolder, onProgress) {
 }
 
 /** Imports the pictures one after the other and counts what happened to them in `result`. */
-async function importPictures(imageEntries, galleryFolder, result, onProgress) {
+async function importPictures(imageEntries, galleryFolder, record, result, onProgress) {
     onProgress(`Found ${imageEntries.length} image(s). Checking existing gallery...`);
-    const record = { fileHashes: new Map(), unreadable: new Set() };
-    const { fileHashes } = record;
-    const existingNames = () => new Set(fileHashes.keys());
     await getExistingGalleryHashes(galleryFolder, record);
 
-    const batchHashes = new Set();
+    const { fileHashes, batchHashes, failedUploads } = record;
+    const finishedNames = () => new Set([...fileHashes.keys()].filter(name => !includesName(failedUploads, name)));
     const sourceCounters = new Map();
 
     for (let i = 0; i < imageEntries.length; i++) {
@@ -327,15 +355,14 @@ async function importPictures(imageEntries, galleryFolder, result, onProgress) {
 
             // Converted files can never hash-match their source on disk, so they
             // dedup on the hash marker carried in the filename instead.
-            const alreadyPresent = convert
-                ? filenamesContainMarker(existingNames(), marker)
-                : [...fileHashes.values()].includes(contentHash);
+            const alreadyPresent = () => batchHashes.has(contentHash) || (convert
+                ? filenamesContainMarker(finishedNames(), marker)
+                : [...fileHashes.values()].includes(contentHash));
 
-            if (alreadyPresent || batchHashes.has(contentHash)) {
+            if (alreadyPresent()) {
                 result.skipped++;
                 continue;
             }
-            batchHashes.add(contentHash);
 
             let uploadBuffer = buffer;
             let uploadExt = sourceExt;
@@ -356,27 +383,40 @@ async function importPictures(imageEntries, galleryFolder, result, onProgress) {
             }
 
             // SillyTavern's upload writes over a file of the same name, so the
-            // folder is listed again as close to the upload as possible.
+            // folder is listed again as close to the upload as possible. The dedup
+            // test and the name then rest on what is there now.
             const base64 = arrayBufferToBase64(uploadBuffer);
             await getExistingGalleryHashes(galleryFolder, record);
             // At most one poster per source clip — otherwise a browser that can
             // never convert would add a fresh one on every import.
-            if (isPoster && filenamesContainPoster(existingNames(), marker)) {
+            if (alreadyPresent() || (isPoster && filenamesContainPoster(finishedNames(), marker))) {
                 result.skipped++;
                 continue;
             }
 
             let filename = generateFilename(entry.source, sourceCounters, uploadExt);
+            let ending = '';
             if (convert) {
-                filename = appendHashMarker(filename, isPoster ? `${marker}${POSTER_SUFFIX}` : marker);
+                const fullMarker = isPoster ? `${marker}${POSTER_SUFFIX}` : marker;
+                filename = appendHashMarker(filename, fullMarker);
+                ending = `_${fullMarker}`;
             }
-            filename = resolveCollision(filename, existingNames(), contentHash);
-            fileHashes.set(filename, null);
+            const takenNames = new Set([...fileHashes.keys(), ...failedUploads]);
+            filename = resolveCollision(filename, takenNames, contentHash, ending);
 
             const nameWithoutExt = filename.substring(0, filename.lastIndexOf('.'));
             const formatWithoutDot = uploadExt.substring(1);
 
-            await uploadToGallery(base64, formatWithoutDot, galleryFolder, nameWithoutExt);
+            try {
+                await uploadToGallery(base64, formatWithoutDot, galleryFolder, nameWithoutExt);
+            } catch (err) {
+                failedUploads.add(filename);
+                throw err;
+            }
+            // Recorded only now, so that a picture whose upload failed is tried
+            // again when a later address serves the same bytes.
+            fileHashes.set(filename, convert ? null : contentHash);
+            batchHashes.set(contentHash, filename);
             result.added++;
             if (convertedKind === 'video') result.converted++;
             else if (isPoster) result.posters++;
@@ -389,6 +429,43 @@ async function importPictures(imageEntries, galleryFolder, result, onProgress) {
     }
 
     result.unreadableFiles = record.unreadable.size;
+    if (failedUploads.size > 0) {
+        // A refused upload usually leaves nothing. Only a file that is there can be incomplete.
+        const listed = await listGalleryFolder(galleryFolder);
+        result.incompleteFiles = [...failedUploads].filter(name => includesName(listed, name));
+        for (const name of result.incompleteFiles) {
+            console.warn(`[Chub Gallery] The upload of ${name} failed, and the file it left may be incomplete.`);
+        }
+    }
+}
+
+// Gallery folders that an import of this page is working on. Two gallery windows
+// share it, so it cannot belong to one button.
+const importsRunning = new Set();
+
+/**
+ * Runs an import under the browser's lock for its folder, which every page of one
+ * browser shares.
+ * @returns {Promise<boolean>} False when another page holds the lock; the import did not run.
+ */
+async function runUnderFolderLock(folderKey, runImport) {
+    let answered = false;
+    try {
+        // Missing in an older browser and on a page that is not secure.
+        if (globalThis.navigator?.locks) {
+            return await navigator.locks.request(`chub-gallery-scraper:${folderKey}`, { ifAvailable: true }, async (lock) => {
+                answered = true;
+                if (!lock) return false;
+                await runImport();
+                return true;
+            });
+        }
+    } catch (err) {
+        if (answered) throw err;
+        console.warn('[Chub Gallery] The browser\'s lock tool failed, so only this page is guarded:', err);
+    }
+    await runImport();
+    return true;
 }
 
 // --- UI ---
@@ -430,22 +507,40 @@ function injectButton(galleryElement) {
         btn.title = 'No Chub origin detected for this character';
     }
 
-    let running = false;
     btn.addEventListener('click', async () => {
-        if (running) return;
+        // Read together and before the first wait: the user can select another
+        // character while the import runs or waits for the lock.
+        const { characterId } = stContext();
         const fullPath = getChubFullPath();
         const folder = getGalleryFolder();
-        if (!fullPath || !folder || btn.classList.contains('disabled')) return;
+        if (!fullPath || !folder) return;
 
-        running = true;
+        const folderKey = galleryFolderOnDisk(folder).toLowerCase();
+        const reportRunning = () => toastr.info(
+            'An import into this gallery folder is already running.', 'Chub Gallery Scraper',
+        );
+        if (importsRunning.has(folderKey)) {
+            reportRunning();
+            return;
+        }
+        if (btn.classList.contains('disabled')) return;
+
+        importsRunning.add(folderKey);
         btn.classList.add('disabled');
         const icon = btn.querySelector('i');
         icon.classList.replace('fa-cloud-arrow-down', 'fa-spinner');
         icon.classList.add('fa-spin');
         try {
-            const result = await fetchAndImportImages(stContext().characterId, folder, (msg) => {
-                btn.title = msg;
+            let result;
+            const ran = await runUnderFolderLock(folderKey, async () => {
+                result = await fetchAndImportImages(characterId, folder, (msg) => {
+                    btn.title = msg;
+                });
             });
+            if (!ran) {
+                reportRunning();
+                return;
+            }
 
             const parts = [];
             if (result.added > 0) {
@@ -490,6 +585,15 @@ function injectButton(galleryElement) {
                 );
             }
 
+            if (result.incompleteFiles.length > 0) {
+                toastr.warning(
+                    'A failed upload left a file that may be incomplete. '
+                    + `Check it, and remove it if it is broken: ${result.incompleteFiles.join(', ')}`,
+                    'Chub Gallery Scraper',
+                    { timeOut: 12000 },
+                );
+            }
+
             // A degraded conversion must not read as plain success. Say what happened,
             // why, and that a retry can still fix it.
             if (result.posters > 0) {
@@ -509,7 +613,7 @@ function injectButton(galleryElement) {
             console.error('[Chub Gallery] Error:', err);
             toastr.error(err.message, 'Chub Gallery Scraper');
         } finally {
-            running = false;
+            importsRunning.delete(folderKey);
             btn.classList.remove('disabled');
             icon.classList.remove('fa-spin');
             icon.classList.replace('fa-spinner', 'fa-cloud-arrow-down');
